@@ -98,28 +98,11 @@ fn current_uid() -> String {
         .unwrap_or_else(|| "501".to_string())
 }
 
-fn merge_hooks_json(bin_path: &Path) -> Result<(), String> {
-    let path = hooks_json_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create hooks dir: {}", e))?;
-    }
-
-    let mut root: Value = if path.exists() {
-        let raw = fs::read_to_string(&path).map_err(|e| format!("read hooks.json: {}", e))?;
-        if raw.trim().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(&raw).map_err(|e| format!("parse hooks.json: {}", e))?
-        }
-    } else {
-        json!({})
-    };
-
+fn merge_hooks_value(mut root: Value, bin: &str) -> Result<Value, String> {
     let obj = root
         .as_object_mut()
         .ok_or_else(|| "hooks.json root must be a JSON object".to_string())?;
 
-    let bin = bin_path.display().to_string();
     obj.insert(
         HOOK_KEY.to_string(),
         json!({
@@ -139,9 +122,37 @@ fn merge_hooks_json(bin_path: &Path) -> Result<(), String> {
             ]
         }),
     );
+    Ok(root)
+}
 
-    let pretty =
-        serde_json::to_string_pretty(&root).map_err(|e| format!("serialize hooks.json: {}", e))?;
+fn remove_hooks_value(mut root: Value) -> Value {
+    if let Some(obj) = root.as_object_mut() {
+        obj.remove(HOOK_KEY);
+    }
+    root
+}
+
+fn merge_hooks_json(bin_path: &Path) -> Result<(), String> {
+    let path = hooks_json_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create hooks dir: {}", e))?;
+    }
+
+    let root: Value = if path.exists() {
+        let raw = fs::read_to_string(&path).map_err(|e| format!("read hooks.json: {}", e))?;
+        if raw.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&raw).map_err(|e| format!("parse hooks.json: {}", e))?
+        }
+    } else {
+        json!({})
+    };
+
+    let bin = bin_path.display().to_string();
+    let merged = merge_hooks_value(root, &bin)?;
+    let pretty = serde_json::to_string_pretty(&merged)
+        .map_err(|e| format!("serialize hooks.json: {}", e))?;
     fs::write(&path, format!("{}\n", pretty)).map_err(|e| format!("write hooks.json: {}", e))?;
     Ok(())
 }
@@ -155,13 +166,11 @@ fn remove_hooks_json_entry() -> Result<(), String> {
     if raw.trim().is_empty() {
         return Ok(());
     }
-    let mut root: Value =
+    let root: Value =
         serde_json::from_str(&raw).map_err(|e| format!("parse hooks.json: {}", e))?;
-    if let Some(obj) = root.as_object_mut() {
-        obj.remove(HOOK_KEY);
-    }
-    let pretty =
-        serde_json::to_string_pretty(&root).map_err(|e| format!("serialize hooks.json: {}", e))?;
+    let cleaned = remove_hooks_value(root);
+    let pretty = serde_json::to_string_pretty(&cleaned)
+        .map_err(|e| format!("serialize hooks.json: {}", e))?;
     fs::write(&path, format!("{}\n", pretty)).map_err(|e| format!("write hooks.json: {}", e))?;
     Ok(())
 }
@@ -366,4 +375,27 @@ pub fn run_uninstall() -> Result<(), String> {
 
     println!("\nUninstalled agy-ghost-prompt cleanly.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hooks_merge_and_remove_preserves_existing_hooks() {
+        let existing = json!({
+            "my-linter": {
+                "PostToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "./lint.sh"}]}]
+            }
+        });
+        let merged = merge_hooks_value(existing, "/usr/local/bin/agy-ghost-prompt").unwrap();
+        assert!(merged.get("my-linter").is_some());
+        assert!(merged.get("agy-ghost-prompt").is_some());
+        assert!(merged["agy-ghost-prompt"]["Stop"].is_array());
+        assert!(merged["agy-ghost-prompt"]["PreInvocation"].is_array());
+
+        let cleaned = remove_hooks_value(merged);
+        assert!(cleaned.get("my-linter").is_some());
+        assert!(cleaned.get("agy-ghost-prompt").is_none());
+    }
 }

@@ -1,4 +1,5 @@
 use crate::ax::{self, Rect};
+use crate::config::{config_path, load_config, AcceptKey, UserConfig};
 use crate::state::{load_state, log_path, now_secs, pick_suggestion, state_path, GhostState};
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
@@ -38,7 +39,6 @@ const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
 const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 
-const KEYCODE_TAB: i64 = 48;
 const KEYCODE_ESCAPE: i64 = 53;
 const KEYCODE_RETURN: i64 = 36;
 const KEYCODE_KP_ENTER: i64 = 76;
@@ -102,6 +102,7 @@ struct OverlayUI {
     visible: bool,
     last_text: String,
     last_rect: Option<Rect>,
+    last_accept_key: AcceptKey,
     dark_mode: bool,
 }
 
@@ -178,6 +179,7 @@ impl OverlayUI {
             visible: false,
             last_text: String::new(),
             last_rect: None,
+            last_accept_key: AcceptKey::Tab,
             dark_mode: !dark, // force apply_theme on init
         };
         ui.apply_theme(dark);
@@ -244,7 +246,7 @@ impl OverlayUI {
         }
     }
 
-    fn show(&mut self, mtm: MainThreadMarker, rect: Rect, text: &str) {
+    fn show(&mut self, mtm: MainThreadMarker, rect: Rect, text: &str, accept_key: AcceptKey) {
         self.apply_theme(detect_dark_mode(mtm));
 
         let screen_h = Self::primary_screen_height(mtm);
@@ -254,15 +256,23 @@ impl OverlayUI {
         let overlay_x = rect.x;
         let overlay_y = screen_h - (rect.y + overlay_h);
 
-        let needs_layout = self
-            .last_rect
-            .map(|r| {
-                (r.x - rect.x).abs() > 0.5
-                    || (r.y - rect.y).abs() > 0.5
-                    || (r.w - rect.w).abs() > 0.5
-                    || (r.h - rect.h).abs() > 0.5
-            })
-            .unwrap_or(true);
+        let key_changed = self.last_accept_key != accept_key;
+        let needs_layout = key_changed
+            || self
+                .last_rect
+                .map(|r| {
+                    (r.x - rect.x).abs() > 0.5
+                        || (r.y - rect.y).abs() > 0.5
+                        || (r.w - rect.w).abs() > 0.5
+                        || (r.h - rect.h).abs() > 0.5
+                })
+                .unwrap_or(true);
+
+        if key_changed {
+            self.badge_label
+                .setStringValue(&NSString::from_str(accept_key.badge_text()));
+            self.last_accept_key = accept_key;
+        }
 
         if needs_layout {
             let frame = NSRect::new(
@@ -273,7 +283,7 @@ impl OverlayUI {
             let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(overlay_w, overlay_h));
             self.container.setFrame(bounds);
 
-            let badge_w = 52.0;
+            let badge_w = accept_key.badge_width();
             let badge_h = 20.0;
             let badge_x = (overlay_w - badge_w - 6.0).max(60.0);
             let badge_y = (overlay_h - badge_h) / 2.0;
@@ -329,6 +339,8 @@ struct DaemonState {
     ui: OverlayUI,
     ghost_state: GhostState,
     state_mtime: Option<SystemTime>,
+    user_config: UserConfig,
+    config_mtime: Option<SystemTime>,
     enabled_pid: Option<i32>,
     last_window_title: String,
     dismissed: HashSet<(u64, String)>,
@@ -398,7 +410,7 @@ extern "C" fn event_tap_callback(
             return;
         };
 
-        if keycode == KEYCODE_TAB && !has_mods {
+        if st.user_config.parsed_accept_key().matches_keycode(keycode) && !has_mods {
             let pid = active.pid;
             let text = active.text.clone();
             let key = active.key.clone();
@@ -457,6 +469,13 @@ fn poll_tick(mtm: MainThreadMarker) {
             }
         }
 
+        let cp = config_path();
+        let cfg_mtime = fs::metadata(&cp).ok().and_then(|m| m.modified().ok());
+        if st.config_mtime != cfg_mtime {
+            st.user_config = load_config();
+            st.config_mtime = cfg_mtime;
+        }
+
         let Some(pid) = ax::frontmost_antigravity_pid() else {
             st.ui.hide();
             st.active = None;
@@ -483,7 +502,10 @@ fn poll_tick(mtm: MainThreadMarker) {
 
         st.last_window_title = composer.window_title.clone();
 
-        if !composer.is_empty || composer.other_input_focused {
+        if !composer.is_empty
+            || composer.other_input_focused
+            || st.user_config.is_project_disabled(&[&composer.window_title])
+        {
             st.ui.hide();
             st.active = None;
             return;
@@ -510,7 +532,8 @@ fn poll_tick(mtm: MainThreadMarker) {
         }
 
         let text = entry.text.clone();
-        st.ui.show(mtm, composer.rect, &text);
+        let accept_key = st.user_config.parsed_accept_key();
+        st.ui.show(mtm, composer.rect, &text, accept_key);
         st.active = Some(ActiveSuggestion { pid, text, key });
     });
 }
@@ -581,12 +604,16 @@ pub fn run_daemon() {
 
     let initial_state = load_state();
     let initial_mtime = fs::metadata(state_path()).ok().and_then(|m| m.modified().ok());
+    let initial_cfg = load_config();
+    let initial_cfg_mtime = fs::metadata(config_path()).ok().and_then(|m| m.modified().ok());
 
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(DaemonState {
             ui,
             ghost_state: initial_state,
             state_mtime: initial_mtime,
+            user_config: initial_cfg,
+            config_mtime: initial_cfg_mtime,
             enabled_pid: None,
             last_window_title: String::new(),
             dismissed: HashSet::new(),

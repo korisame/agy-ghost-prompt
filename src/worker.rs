@@ -1,7 +1,7 @@
 use crate::config::load_config;
 use crate::hook::{
     append_log, build_prompt, clean_suggestion, extract_recent_dialogue, resolve_agy_bin,
-    resolve_conversation_title, INTERNAL_ENV,
+    resolve_conversation_meta, INTERNAL_ENV,
 };
 use crate::state::{cache_dir, clear_suggestion, now_secs, save_suggestion, SuggestionEntry};
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,10 @@ const MAX_TURNS_PER_SESSION: usize = 20;
 pub struct WorkerJob {
     pub conversation_id: String,
     pub transcript_path: String,
+    #[serde(default)]
+    pub workspace_paths: Vec<String>,
+    #[serde(default)]
+    pub cwd: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -60,6 +64,7 @@ struct WarmAgy {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     turns: usize,
+    model: String,
 }
 
 impl WarmAgy {
@@ -91,6 +96,7 @@ impl WarmAgy {
             stdin,
             stdout,
             turns: 0,
+            model: model.clone(),
         };
 
         // Pre-warm runtime + prompt cache immediately so first real turn is ~1.5s
@@ -140,14 +146,39 @@ impl Drop for WarmAgy {
 }
 
 fn process_job(warm: &mut Option<WarmAgy>, job: &WorkerJob) {
-    let window_title = match resolve_conversation_title(&job.conversation_id) {
+    let cfg = load_config();
+    let meta = match resolve_conversation_meta(&job.conversation_id) {
         Err(()) => {
             append_log(&format!("skip subagent conversation {}", job.conversation_id));
             return;
         }
-        Ok(Some(title)) => Some(title),
-        Ok(None) => crate::ax::get_active_window_title(),
+        Ok(m) => m,
     };
+
+    let window_title = meta
+        .as_ref()
+        .and_then(|m| m.title.clone())
+        .or_else(crate::ax::get_active_window_title);
+
+    let mut cands: Vec<&str> = job.workspace_paths.iter().map(String::as_str).collect();
+    if !job.cwd.is_empty() {
+        cands.push(&job.cwd);
+    }
+    if let Some(ref m) = meta {
+        cands.push(&m.project_id);
+        cands.push(&m.workspace_uris);
+    }
+    if let Some(ref t) = window_title {
+        cands.push(t);
+    }
+    if cfg.is_project_disabled(&cands) {
+        let _ = clear_suggestion(&job.conversation_id, window_title.as_deref());
+        append_log(&format!(
+            "skip disabled project [warm] ({:?})",
+            window_title
+        ));
+        return;
+    }
 
     let Some(snap) = extract_recent_dialogue(&job.transcript_path) else {
         append_log(&format!(
@@ -159,10 +190,10 @@ fn process_job(warm: &mut Option<WarmAgy>, job: &WorkerJob) {
 
     let prompt = build_prompt(&snap, true);
 
-    // Ensure warm child exists and hasn't exceeded turn limit
+    // Ensure warm child exists, matches current configured model, and hasn't exceeded turn limit
     if warm
         .as_ref()
-        .map(|w| w.turns >= MAX_TURNS_PER_SESSION)
+        .map(|w| w.turns >= MAX_TURNS_PER_SESSION || w.model != cfg.model)
         .unwrap_or(true)
     {
         *warm = WarmAgy::spawn();

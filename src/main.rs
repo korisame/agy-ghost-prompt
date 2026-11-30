@@ -24,7 +24,13 @@ fn print_usage() {
 }
 
 fn run_status() {
+    let cfg = config::load_config();
     println!("AXIsProcessTrusted: {}", ax::is_trusted());
+    println!("Config file: {}", config::config_path().display());
+    println!(
+        "Config: model={} theme={} accept_key={} max_chars={} disabled_projects={:?}",
+        cfg.model, cfg.theme, cfg.accept_key, cfg.max_chars, cfg.disabled_projects
+    );
     println!("State file: {}", state::state_path().display());
     if let Some(pid) = ax::any_antigravity_pid() {
         println!("Antigravity PID: {}", pid);

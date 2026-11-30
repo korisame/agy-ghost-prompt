@@ -89,14 +89,16 @@ launchctl kickstart -k gui/$(id -u)/com.agy-ghost-prompt.daemon
 
 ## Configuration
 
-Zero config is required. To customize, create `~/.config/agy-ghost-prompt/config.json`:
+Zero config is required. To customize, create `~/.config/agy-ghost-prompt/config.json` (reloaded live by the daemon — no restart needed):
 
 ```json
 {
   "model": "gemini-4-hydrogen-low",
   "theme": "auto",
   "max_chars": 110,
-  "max_age_secs": 1800
+  "max_age_secs": 1800,
+  "accept_key": "tab",
+  "disabled_projects": ["private-repo", "~/work/sensitive"]
 }
 ```
 
@@ -106,6 +108,8 @@ Zero config is required. To customize, create `~/.config/agy-ghost-prompt/config
 | `theme` | `"auto"` | `"auto"` (follows macOS appearance), `"dark"`, or `"light"`. |
 | `max_chars` | `110` | Maximum suggestion length before truncation. |
 | `max_age_secs` | `1800` | Seconds before unused cached suggestions expire. |
+| `accept_key` | `"tab"` | Key used to accept the ghost prompt: `"tab"`, `"right"` (Right Arrow), or `"both"`. |
+| `disabled_projects` | `[]` | List of project IDs, folder names, or workspace paths (supports `~/`) where ghost suggestions are completely skipped. |
 | `agy_bin` | `null` | Optional explicit path to `agy` (also overridable via `AGY_BIN`). |
 
 ---

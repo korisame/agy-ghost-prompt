@@ -6,6 +6,48 @@ pub const DEFAULT_MODEL: &str = "gemini-4-hydrogen-low";
 pub const DEFAULT_MAX_CHARS: usize = 110;
 pub const DEFAULT_MAX_AGE_SECS: u64 = 1800;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptKey {
+    Tab,
+    Right,
+    Both,
+}
+
+impl AcceptKey {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_lowercase().as_str() {
+            "right" | "right_arrow" | "rightarrow" | "arrow_right" => Self::Right,
+            "both" => Self::Both,
+            _ => Self::Tab,
+        }
+    }
+
+    pub fn matches_keycode(self, keycode: i64) -> bool {
+        const KEYCODE_TAB: i64 = 48;
+        const KEYCODE_RIGHT: i64 = 124;
+        match self {
+            Self::Tab => keycode == KEYCODE_TAB,
+            Self::Right => keycode == KEYCODE_RIGHT,
+            Self::Both => keycode == KEYCODE_TAB || keycode == KEYCODE_RIGHT,
+        }
+    }
+
+    pub fn badge_text(self) -> &'static str {
+        match self {
+            Self::Tab => "⇥ Tab",
+            Self::Right => "→ Right",
+            Self::Both => "⇥ Tab",
+        }
+    }
+
+    pub fn badge_width(self) -> f64 {
+        match self {
+            Self::Tab | Self::Both => 52.0,
+            Self::Right => 60.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserConfig {
@@ -14,6 +56,10 @@ pub struct UserConfig {
     pub theme: String,
     pub max_chars: usize,
     pub max_age_secs: u64,
+    /// "tab" (default), "right" (Right Arrow), or "both"
+    pub accept_key: String,
+    /// Project IDs, workspace folder paths, or folder names where ghost suggestions are disabled
+    pub disabled_projects: Vec<String>,
     pub agy_bin: Option<String>,
 }
 
@@ -24,8 +70,51 @@ impl Default for UserConfig {
             theme: "auto".to_string(),
             max_chars: DEFAULT_MAX_CHARS,
             max_age_secs: DEFAULT_MAX_AGE_SECS,
+            accept_key: "tab".to_string(),
+            disabled_projects: Vec::new(),
             agy_bin: None,
         }
+    }
+}
+
+impl UserConfig {
+    pub fn parsed_accept_key(&self) -> AcceptKey {
+        AcceptKey::parse(&self.accept_key)
+    }
+
+    /// Returns true if any non-empty `disabled_projects` entry matches one of the candidate
+    /// paths, workspace URIs, project IDs, or conversation titles (case-insensitive).
+    pub fn is_project_disabled(&self, candidates: &[&str]) -> bool {
+        if self.disabled_projects.is_empty() {
+            return false;
+        }
+        let home = std::env::var("HOME").unwrap_or_default();
+        for pattern in &self.disabled_projects {
+            let p = pattern.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let expanded = if let Some(rest) = p.strip_prefix("~/") {
+                if !home.is_empty() {
+                    format!("{}/{}", home, rest)
+                } else {
+                    p.to_string()
+                }
+            } else {
+                p.to_string()
+            };
+            let needle = expanded.to_lowercase();
+            for cand in candidates {
+                let hay = cand.trim().to_lowercase();
+                if hay.is_empty() {
+                    continue;
+                }
+                if hay == needle || hay.contains(&needle) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -73,5 +162,33 @@ mod tests {
         assert_eq!(cfg.theme, "auto");
         assert_eq!(cfg.max_chars, 110);
         assert_eq!(cfg.max_age_secs, 1800);
+        assert_eq!(cfg.parsed_accept_key(), AcceptKey::Tab);
+        assert!(cfg.disabled_projects.is_empty());
+    }
+
+    #[test]
+    fn accept_key_parsing_and_matching() {
+        assert_eq!(AcceptKey::parse("tab"), AcceptKey::Tab);
+        assert_eq!(AcceptKey::parse("right"), AcceptKey::Right);
+        assert_eq!(AcceptKey::parse("RightArrow"), AcceptKey::Right);
+        assert_eq!(AcceptKey::parse("both"), AcceptKey::Both);
+        assert!(AcceptKey::Tab.matches_keycode(48));
+        assert!(!AcceptKey::Tab.matches_keycode(124));
+        assert!(AcceptKey::Right.matches_keycode(124));
+        assert!(!AcceptKey::Right.matches_keycode(48));
+        assert!(AcceptKey::Both.matches_keycode(48));
+        assert!(AcceptKey::Both.matches_keycode(124));
+    }
+
+    #[test]
+    fn disabled_projects_matching() {
+        let cfg = UserConfig {
+            disabled_projects: vec!["secret-repo".into(), "/work/private".into()],
+            ..UserConfig::default()
+        };
+        assert!(cfg.is_project_disabled(&["/Users/dev/secret-repo"]));
+        assert!(cfg.is_project_disabled(&["file:///work/private/app"]));
+        assert!(cfg.is_project_disabled(&["Secret-Repo"]));
+        assert!(!cfg.is_project_disabled(&["/Users/dev/public-repo"]));
     }
 }

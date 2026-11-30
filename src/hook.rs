@@ -55,6 +55,10 @@ struct StopHookInput {
     transcript_path: String,
     #[serde(default)]
     termination_reason: String,
+    #[serde(default)]
+    workspace_paths: Vec<String>,
+    #[serde(default)]
+    cwd: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -150,9 +154,25 @@ pub fn run_hook() {
             || input.termination_reason == "INJECTED_RESPONSE";
 
         if should_run && !input.transcript_path.is_empty() {
+            let cfg = load_config();
+            let mut cands: Vec<&str> = input.workspace_paths.iter().map(String::as_str).collect();
+            if !input.cwd.is_empty() {
+                cands.push(&input.cwd);
+            }
+            if cfg.is_project_disabled(&cands) {
+                append_log(&format!(
+                    "skip disabled project on Stop hook ({})",
+                    input.conversation_id
+                ));
+                println!("{{}}");
+                return;
+            }
+
             let job = WorkerJob {
                 conversation_id: input.conversation_id.clone(),
                 transcript_path: input.transcript_path.clone(),
+                workspace_paths: input.workspace_paths.clone(),
+                cwd: input.cwd.clone(),
             };
             if !worker::try_enqueue(&job) {
                 if let Ok(exe) = std::env::current_exe() {
@@ -293,7 +313,25 @@ pub fn resolve_agy_bin() -> String {
     "agy".to_string()
 }
 
-fn query_sqlite_title(db_path: &str, conversation_id: &str) -> Result<Option<String>, ()> {
+pub struct ConversationMeta {
+    pub title: Option<String>,
+    pub project_id: String,
+    pub workspace_uris: String,
+}
+
+fn col_str(stmt: *mut c_void, col: c_int) -> String {
+    let p = unsafe { sqlite3_column_text(stmt, col) };
+    if p.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(p as *const c_char) }
+            .to_string_lossy()
+            .trim()
+            .to_string()
+    }
+}
+
+fn query_sqlite_meta(db_path: &str, conversation_id: &str) -> Result<Option<ConversationMeta>, ()> {
     let Ok(c_path) = CString::new(db_path) else {
         return Ok(None);
     };
@@ -309,7 +347,7 @@ fn query_sqlite_title(db_path: &str, conversation_id: &str) -> Result<Option<Str
     unsafe { sqlite3_busy_timeout(db, 1000) };
 
     let sql = CString::new(
-        "SELECT nesting_depth, parent_conversation_id, title FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+        "SELECT nesting_depth, parent_conversation_id, title, project_id, workspace_uris FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
     )
     .unwrap();
     let mut stmt: *mut c_void = ptr::null_mut();
@@ -331,30 +369,18 @@ fn query_sqlite_title(db_path: &str, conversation_id: &str) -> Result<Option<Str
 
     let result = if unsafe { sqlite3_step(stmt) } == SQLITE_ROW {
         let depth = unsafe { sqlite3_column_int(stmt, 0) };
-        let parent_ptr = unsafe { sqlite3_column_text(stmt, 1) };
-        let title_ptr = unsafe { sqlite3_column_text(stmt, 2) };
-        let parent = if parent_ptr.is_null() {
-            String::new()
-        } else {
-            unsafe { CStr::from_ptr(parent_ptr as *const c_char) }
-                .to_string_lossy()
-                .trim()
-                .to_string()
-        };
-        let title = if title_ptr.is_null() {
-            String::new()
-        } else {
-            unsafe { CStr::from_ptr(title_ptr as *const c_char) }
-                .to_string_lossy()
-                .trim()
-                .to_string()
-        };
+        let parent = col_str(stmt, 1);
+        let title = col_str(stmt, 2);
+        let project_id = col_str(stmt, 3);
+        let workspace_uris = col_str(stmt, 4);
         if depth > 0 || !parent.is_empty() {
             Err(())
-        } else if !title.is_empty() {
-            Ok(Some(title))
         } else {
-            Ok(None)
+            Ok(Some(ConversationMeta {
+                title: if title.is_empty() { None } else { Some(title) },
+                project_id,
+                workspace_uris,
+            }))
         }
     } else {
         Ok(None)
@@ -367,10 +393,7 @@ fn query_sqlite_title(db_path: &str, conversation_id: &str) -> Result<Option<Str
     result
 }
 
-/// Fetches the exact conversation title via Antigravity's local SQLite index (native libsqlite3 FFI,
-/// immune to ~/.sqliterc and PATH) with fallback to the local Language Server RPC.
-/// Returns `Err(())` if this is a child/subagent conversation that should be skipped.
-pub fn resolve_conversation_title(conversation_id: &str) -> Result<Option<String>, ()> {
+pub fn resolve_conversation_meta(conversation_id: &str) -> Result<Option<ConversationMeta>, ()> {
     if conversation_id.is_empty() {
         return Ok(None);
     }
@@ -378,13 +401,29 @@ pub fn resolve_conversation_title(conversation_id: &str) -> Result<Option<String
     if let Ok(home) = std::env::var("HOME") {
         let db_path = format!("{}/.gemini/antigravity/conversation_summaries.db", home);
         if std::path::Path::new(&db_path).exists() {
-            match query_sqlite_title(&db_path, conversation_id) {
+            match query_sqlite_meta(&db_path, conversation_id) {
                 Err(()) => return Err(()),
-                Ok(Some(title)) => return Ok(Some(title)),
+                Ok(Some(meta)) => return Ok(Some(meta)),
                 Ok(None) => {}
             }
         }
     }
+
+    Ok(resolve_conversation_title_rpc(conversation_id)?.map(|t| ConversationMeta {
+        title: Some(t),
+        project_id: String::new(),
+        workspace_uris: String::new(),
+    }))
+}
+
+/// Fetches the exact conversation title via Antigravity's local SQLite index (native libsqlite3 FFI,
+/// immune to ~/.sqliterc and PATH) with fallback to the local Language Server RPC.
+/// Returns `Err(())` if this is a child/subagent conversation that should be skipped.
+pub fn resolve_conversation_title(conversation_id: &str) -> Result<Option<String>, ()> {
+    Ok(resolve_conversation_meta(conversation_id)?.and_then(|m| m.title))
+}
+
+fn resolve_conversation_title_rpc(conversation_id: &str) -> Result<Option<String>, ()> {
 
     let (Ok(addr), Ok(csrf)) = (
         std::env::var("ANTIGRAVITY_LS_ADDRESS"),
@@ -464,21 +503,41 @@ pub fn build_prompt(snap: &DialogueSnapshot, warm_session: bool) -> String {
 }
 
 pub fn run_generate(conversation_id: &str, transcript_path: &str) {
-    let window_title = match resolve_conversation_title(conversation_id) {
+    let cfg = load_config();
+    let meta = match resolve_conversation_meta(conversation_id) {
         Err(()) => {
             append_log(&format!("skip subagent conversation {}", conversation_id));
             return;
         }
-        Ok(Some(title)) => Some(title),
-        Ok(None) => ax::get_active_window_title(),
+        Ok(m) => m,
     };
+
+    let window_title = meta
+        .as_ref()
+        .and_then(|m| m.title.clone())
+        .or_else(ax::get_active_window_title);
+
+    if let Some(ref m) = meta {
+        let mut cands = vec![m.project_id.as_str(), m.workspace_uris.as_str()];
+        if let Some(ref t) = window_title {
+            cands.push(t.as_str());
+        }
+        if cfg.is_project_disabled(&cands) {
+            let _ = clear_suggestion(conversation_id, window_title.as_deref());
+            append_log(&format!(
+                "skip disabled project ({:?}, project={})",
+                window_title, m.project_id
+            ));
+            return;
+        }
+    }
 
     let Some(snap) = extract_recent_dialogue(transcript_path) else {
         append_log(&format!("generate: no dialogue found in {}", transcript_path));
         return;
     };
 
-    let model = load_config().model;
+    let model = cfg.model;
     let prompt = build_prompt(&snap, false);
 
     let agy_bin = resolve_agy_bin();
