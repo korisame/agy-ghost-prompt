@@ -1,0 +1,140 @@
+mod ax;
+mod config;
+mod hook;
+mod install;
+mod overlay;
+mod state;
+mod worker;
+
+use std::env;
+
+fn print_usage() {
+    eprintln!(
+        "Usage: agy-ghost-prompt <command>\n\
+         Commands:\n\
+         \x20 install                                Build app bundle, register hooks, and load LaunchAgent\n\
+         \x20 uninstall                              Unload LaunchAgent, remove hooks and app bundle\n\
+         \x20 hook                                   Antigravity Stop hook entrypoint (reads stdin JSON)\n\
+         \x20 clear                                  Antigravity PreInvocation hook entrypoint\n\
+         \x20 generate --conversation-id ID --transcript PATH\n\
+         \x20 daemon                                 Run macOS ghost-text overlay & Tab interceptor\n\
+         \x20 status                                 Inspect Accessibility, Antigravity composer, and state\n\
+         \x20 set-test <text>                        Set a test suggestion for the active Antigravity window"
+    );
+}
+
+fn run_status() {
+    println!("AXIsProcessTrusted: {}", ax::is_trusted());
+    println!("State file: {}", state::state_path().display());
+    if let Some(pid) = ax::any_antigravity_pid() {
+        println!("Antigravity PID: {}", pid);
+        ax::enable_manual_accessibility(pid);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Some(c) = ax::inspect_composer(pid) {
+            println!(
+                "Composer: title={:?} rect=({:.1},{:.1},{:.1},{:.1}) empty={} focused={} running={}",
+                c.window_title,
+                c.rect.x,
+                c.rect.y,
+                c.rect.w,
+                c.rect.h,
+                c.is_empty,
+                c.is_focused,
+                c.is_agent_running
+            );
+        } else {
+            println!("Composer: not found");
+        }
+    } else {
+        println!("Antigravity: not running");
+    }
+    let st = state::load_state();
+    println!("Saved suggestions by_title: {}", st.by_title.len());
+    if let Some(latest) = st.latest {
+        println!(
+            "Latest: {:?} (title={:?}, age={}s)",
+            latest.text,
+            latest.window_title,
+            state::now_secs().saturating_sub(latest.updated_at)
+        );
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        // When launched as a macOS .app bundle without CLI arguments, run the daemon directly
+        if args
+            .first()
+            .map(|p| p.contains(".app/Contents/MacOS/"))
+            .unwrap_or(false)
+        {
+            overlay::run_daemon();
+            return;
+        }
+        print_usage();
+        std::process::exit(1);
+    }
+
+    match args[1].as_str() {
+        "install" => {
+            if let Err(e) = install::run_install() {
+                eprintln!("install failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+        "uninstall" => {
+            if let Err(e) = install::run_uninstall() {
+                eprintln!("uninstall failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+        "hook" => hook::run_hook(),
+        "clear" => hook::run_clear_hook(),
+        "generate" => {
+            let mut conv_id = String::new();
+            let mut transcript = String::new();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--conversation-id" if i + 1 < args.len() => {
+                        conv_id = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--transcript" if i + 1 < args.len() => {
+                        transcript = args[i + 1].clone();
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            if transcript.is_empty() {
+                eprintln!("generate requires --transcript <path>");
+                std::process::exit(1);
+            }
+            hook::run_generate(&conv_id, &transcript);
+        }
+        "daemon" => overlay::run_daemon(),
+        "status" => run_status(),
+        "set-test" => {
+            let text = args[2..].join(" ");
+            if text.is_empty() {
+                eprintln!("set-test requires suggestion text");
+                std::process::exit(1);
+            }
+            let title = ax::get_active_window_title();
+            let entry = state::SuggestionEntry {
+                text: text.clone(),
+                conversation_id: "test".to_string(),
+                window_title: title.clone(),
+                updated_at: state::now_secs(),
+            };
+            state::save_suggestion(entry).expect("save_suggestion failed");
+            println!("Saved test suggestion for {:?}: {:?}", title, text);
+        }
+        _ => {
+            print_usage();
+            std::process::exit(1);
+        }
+    }
+}
