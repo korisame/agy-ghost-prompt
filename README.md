@@ -1,5 +1,9 @@
 # agy-ghost-prompt
 
+[![CI](https://github.com/korisame/agy-ghost-prompt/actions/workflows/ci.yml/badge.svg)](https://github.com/korisame/agy-ghost-prompt/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/korisame/agy-ghost-prompt)](https://github.com/korisame/agy-ghost-prompt/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Codex / Claude-style **`Tab`-to-accept ghost follow-up prompts** for the **Google Antigravity** macOS desktop app — built in native Rust + AppKit without patching or re-signing Antigravity.
 
 ![Live demo: cycling 3 ranked ghost suggestions with Shift+Tab and accepting with Tab](assets/demo.gif)
@@ -67,12 +71,12 @@ Antigravity turn ends
 
 ## Quick Install
 
-### Option A: Prebuilt macOS Universal Binary (no Rust needed)
-Download the latest `agy-ghost-prompt-*-macos-universal.tar.gz` from [GitHub Releases](https://github.com/korisame/agy-ghost-prompt/releases):
+### Option A: One-command install (Prebuilt macOS Universal Binary — no Rust needed)
+Downloads the signed-ready universal binary (`arm64` + `x86_64`) from [Release `v0.2.0`](https://github.com/korisame/agy-ghost-prompt/releases/tag/v0.2.0) and runs `install`:
 
 ```bash
-tar -xzf agy-ghost-prompt-*-macos-universal.tar.gz
-./agy-ghost-prompt install
+curl -fsSL https://github.com/korisame/agy-ghost-prompt/releases/download/v0.2.0/agy-ghost-prompt-v0.2.0-macos-universal.tar.gz \
+  | tar -xz -C /tmp agy-ghost-prompt && /tmp/agy-ghost-prompt install && rm -f /tmp/agy-ghost-prompt
 ```
 
 ### Option B: Build from source (requires Rust `cargo`)
