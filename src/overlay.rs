@@ -1,21 +1,27 @@
-use crate::ax::{self, Rect};
+use crate::ax::{self, AXObserverRef, AXUIElementRef, OwnedAXObserver, Rect};
 use crate::config::{config_path, load_config, AcceptKey, UserConfig};
-use crate::state::{load_state, log_path, now_secs, pick_suggestion, state_path, GhostState};
+use crate::state::{
+    cache_dir, load_state, log_path, now_secs, pick_suggestion, state_path, GhostState,
+};
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
     NSBox, NSBoxType, NSColor, NSFloatingWindowLevel, NSFont, NSLineBreakMode, NSPanel, NSScreen,
-    NSTextAlignment, NSTextField, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSTextAlignment, NSTextField, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceDidActivateApplicationNotification,
+    NSWorkspaceDidDeactivateApplicationNotification, NSWorkspaceDidHideApplicationNotification,
+    NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidUnhideApplicationNotification,
 };
 use objc2_foundation::{
-    NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer,
+    NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::ffi::c_void;
+use std::ffi::{c_void, CString};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::ptr;
 use std::time::SystemTime;
 
@@ -39,9 +45,31 @@ const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
 const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 
+const KEYCODE_TAB: i64 = 48;
 const KEYCODE_ESCAPE: i64 = 53;
 const KEYCODE_RETURN: i64 = 36;
 const KEYCODE_KP_ENTER: i64 = 76;
+const KEYCODE_BACKSPACE: i64 = 51;
+const KEYCODE_FORWARD_DELETE: i64 = 117;
+const KEYCODE_UP: i64 = 126;
+const KEYCODE_DOWN: i64 = 125;
+const KEYCODE_X: i64 = 7;
+const KEYCODE_Z: i64 = 6;
+const KEYCODE_V: i64 = 9;
+
+#[repr(C)]
+struct CFRunLoopSourceContext {
+    version: isize,
+    info: *mut c_void,
+    retain: Option<extern "C" fn(*const c_void) -> *const c_void>,
+    release: Option<extern "C" fn(*const c_void)>,
+    copy_description: Option<extern "C" fn(*const c_void) -> CFStringRef>,
+    equal: Option<extern "C" fn(*const c_void, *const c_void) -> u8>,
+    hash: Option<extern "C" fn(*const c_void) -> usize>,
+    schedule: Option<extern "C" fn(*mut c_void, CFRunLoopRef, CFStringRef)>,
+    cancel: Option<extern "C" fn(*mut c_void, CFRunLoopRef, CFStringRef)>,
+    perform: Option<extern "C" fn(*mut c_void)>,
+}
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -66,8 +94,15 @@ extern "C" {
         port: CFMachPortRef,
         order: isize,
     ) -> CFRunLoopSourceRef;
+    fn CFRunLoopSourceCreate(
+        allocator: *const c_void,
+        order: isize,
+        context: *mut CFRunLoopSourceContext,
+    ) -> CFRunLoopSourceRef;
+    fn CFRunLoopSourceSignal(source: CFRunLoopSourceRef);
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    fn CFRunLoopWakeUp(rl: CFRunLoopRef);
     fn CFRelease(cf: *const c_void);
 }
 
@@ -82,7 +117,7 @@ fn daemon_log(msg: &str) {
 }
 
 fn detect_dark_mode(mtm: MainThreadMarker) -> bool {
-    match crate::config::load_config().theme.as_str() {
+    match load_config().theme.as_str() {
         "dark" => return true,
         "light" => return false,
         _ => {}
@@ -93,6 +128,19 @@ fn detect_dark_mode(mtm: MainThreadMarker) -> bool {
     eff.bestMatchFromAppearancesWithNames(&names).is_some()
 }
 
+fn format_badge(accept_key: AcceptKey, idx: usize, total: usize) -> (String, f64) {
+    if total > 1 {
+        let label = format!("{}/{} · {}", idx + 1, total, accept_key.badge_text());
+        let width = accept_key.badge_width() + 34.0;
+        (label, width)
+    } else {
+        (
+            accept_key.badge_text().to_string(),
+            accept_key.badge_width(),
+        )
+    }
+}
+
 struct OverlayUI {
     panel: Retained<NSPanel>,
     container: Retained<NSBox>,
@@ -101,14 +149,14 @@ struct OverlayUI {
     badge_label: Retained<NSTextField>,
     visible: bool,
     last_text: String,
+    last_badge: String,
     last_rect: Option<Rect>,
-    last_accept_key: AcceptKey,
     dark_mode: bool,
 }
 
 impl OverlayUI {
     fn new(mtm: MainThreadMarker) -> Self {
-        let initial_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(500.0, 32.0));
+        let initial_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(500.0, 40.0));
         let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             mtm.alloc::<NSPanel>(),
@@ -145,7 +193,7 @@ impl OverlayUI {
 
         let badge_box = NSBox::initWithFrame(
             mtm.alloc::<NSBox>(),
-            NSRect::new(NSPoint::new(430.0, 5.0), NSSize::new(52.0, 20.0)),
+            NSRect::new(NSPoint::new(430.0, 10.0), NSSize::new(52.0, 20.0)),
         );
         badge_box.setBoxType(NSBoxType::Custom);
         badge_box.setCornerRadius(4.0);
@@ -178,9 +226,9 @@ impl OverlayUI {
             badge_label,
             visible: false,
             last_text: String::new(),
+            last_badge: "⇥ Tab".to_string(),
             last_rect: None,
-            last_accept_key: AcceptKey::Tab,
-            dark_mode: !dark, // force apply_theme on init
+            dark_mode: !dark,
         };
         ui.apply_theme(dark);
         ui
@@ -246,18 +294,26 @@ impl OverlayUI {
         }
     }
 
-    fn show(&mut self, mtm: MainThreadMarker, rect: Rect, text: &str, accept_key: AcceptKey) {
+    fn show(
+        &mut self,
+        mtm: MainThreadMarker,
+        rect: Rect,
+        text: &str,
+        accept_key: AcceptKey,
+        idx: usize,
+        total: usize,
+    ) {
         self.apply_theme(detect_dark_mode(mtm));
 
+        let (badge_text, badge_w) = format_badge(accept_key, idx, total);
         let screen_h = Self::primary_screen_height(mtm);
-        // Cover the full AXTextArea rect (40px with Tailwind p-2 + leading-6) cleanly so placeholder never peeks
         let overlay_h = rect.h.clamp(30.0, 40.0);
-        let overlay_w = rect.w.max(120.0);
+        let overlay_w = rect.w.max(140.0);
         let overlay_x = rect.x;
         let overlay_y = screen_h - (rect.y + overlay_h);
 
-        let key_changed = self.last_accept_key != accept_key;
-        let needs_layout = key_changed
+        let badge_changed = self.last_badge != badge_text;
+        let needs_layout = badge_changed
             || self
                 .last_rect
                 .map(|r| {
@@ -268,10 +324,10 @@ impl OverlayUI {
                 })
                 .unwrap_or(true);
 
-        if key_changed {
+        if badge_changed {
             self.badge_label
-                .setStringValue(&NSString::from_str(accept_key.badge_text()));
-            self.last_accept_key = accept_key;
+                .setStringValue(&NSString::from_str(&badge_text));
+            self.last_badge = badge_text;
         }
 
         if needs_layout {
@@ -283,7 +339,6 @@ impl OverlayUI {
             let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(overlay_w, overlay_h));
             self.container.setFrame(bounds);
 
-            let badge_w = accept_key.badge_width();
             let badge_h = 20.0;
             let badge_x = (overlay_w - badge_w - 6.0).max(60.0);
             let badge_y = (overlay_h - badge_h) / 2.0;
@@ -315,8 +370,14 @@ impl OverlayUI {
             self.panel.orderFrontRegardless();
             self.visible = true;
             daemon_log(&format!(
-                "overlay shown at ({:.0},{:.0},{:.0}x{:.0}): {:?}",
-                overlay_x, overlay_y, overlay_w, overlay_h, text
+                "overlay shown [{}/{}] at ({:.0},{:.0},{:.0}x{:.0}): {:?}",
+                idx + 1,
+                total,
+                overlay_x,
+                overlay_y,
+                overlay_w,
+                overlay_h,
+                text
             ));
         }
     }
@@ -331,7 +392,9 @@ impl OverlayUI {
 
 struct ActiveSuggestion {
     pid: i32,
-    text: String,
+    rect: Rect,
+    suggestions: Vec<String>,
+    selected_idx: usize,
     key: (u64, String),
 }
 
@@ -341,16 +404,53 @@ struct DaemonState {
     state_mtime: Option<SystemTime>,
     user_config: UserConfig,
     config_mtime: Option<SystemTime>,
-    enabled_pid: Option<i32>,
+    ax_observer: Option<OwnedAXObserver>,
     last_window_title: String,
     dismissed: HashSet<(u64, String)>,
     active: Option<ActiveSuggestion>,
     tap_port: CFMachPortRef,
-    suppress_until_empty_check: u8,
+    event_target: Retained<EventTarget>,
+    pending_timer: Option<Retained<NSTimer>>,
 }
 
 thread_local! {
     static STATE: RefCell<Option<DaemonState>> = const { RefCell::new(None) };
+}
+
+fn schedule_refresh(delay_secs: f64) {
+    STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ref mut st) = *borrow else {
+            return;
+        };
+        if let Some(old) = st.pending_timer.take() {
+            old.invalidate();
+        }
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                delay_secs,
+                &st.event_target,
+                objc2::sel!(onRefreshTimer:),
+                None,
+                false,
+            )
+        };
+        st.pending_timer = Some(timer);
+    });
+}
+
+extern "C" fn ax_observer_callback(
+    _observer: AXObserverRef,
+    _element: AXUIElementRef,
+    _notification: CFStringRef,
+    _refcon: *mut c_void,
+) {
+    // Debounce bursty AX notifications (e.g. window drag/resize or React DOM updates)
+    schedule_refresh(0.035);
+}
+
+extern "C" fn kqueue_wakeup_perform(_info: *mut c_void) {
+    schedule_refresh(0.02);
 }
 
 extern "C" fn event_tap_callback(
@@ -378,6 +478,14 @@ extern "C" fn event_tap_callback(
 
     let keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
     let flags = unsafe { CGEventGetFlags(event) };
+    let shift_only = (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0
+        && (flags
+            & (K_CG_EVENT_FLAG_MASK_COMMAND
+                | K_CG_EVENT_FLAG_MASK_CONTROL
+                | K_CG_EVENT_FLAG_MASK_ALTERNATE))
+            == 0;
+    let cmd_only = (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0
+        && (flags & (K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_ALTERNATE)) == 0;
     let has_mods = (flags
         & (K_CG_EVENT_FLAG_MASK_COMMAND
             | K_CG_EVENT_FLAG_MASK_CONTROL
@@ -387,32 +495,73 @@ extern "C" fn event_tap_callback(
 
     let mut swallow = false;
     let mut to_insert: Option<(i32, String)> = None;
+    let mut recheck_delay: Option<f64> = None;
 
     STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ref mut st) = *borrow else {
             return;
         };
+
         if !st.ui.visible {
-            // Even if overlay was hidden while typing, pressing Enter to submit immediately dismisses
-            // any previous turn's cached suggestion for this chat (0ms, no AX IPC inside event tap).
-            if (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER)
-                && !has_mods
-                && !st.last_window_title.is_empty()
-            {
-                if let Some(entry) = pick_suggestion(&st.ghost_state, &st.last_window_title) {
-                    st.dismissed.insert((entry.updated_at, entry.text.clone()));
+            // Only act on non-visible keys when Antigravity is actually active
+            if !st.last_window_title.is_empty() {
+                if (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER) && !has_mods {
+                    if let Some(entry) = pick_suggestion(&st.ghost_state, &st.last_window_title) {
+                        st.dismissed.insert((entry.updated_at, entry.text.clone()));
+                    }
+                } else if keycode == KEYCODE_BACKSPACE
+                    || keycode == KEYCODE_FORWARD_DELETE
+                    || (cmd_only
+                        && matches!(keycode, KEYCODE_X | KEYCODE_Z | KEYCODE_V))
+                {
+                    // Chromium/Lexical doesn't always fire AXValueChanged when deleted back to empty:
+                    // schedule one single 90ms recheck (zero polling when idle).
+                    recheck_delay = Some(0.09);
                 }
             }
             return;
         }
-        let Some(active) = st.active.as_ref() else {
+
+        let Some(active) = st.active.as_mut() else {
             return;
         };
 
+        // Cycle suggestions: Shift+Tab or Down Arrow -> next; Up Arrow -> previous
+        let cycle_delta: Option<isize> = if active.suggestions.len() > 1 {
+            if (keycode == KEYCODE_TAB && shift_only) || (keycode == KEYCODE_DOWN && !has_mods) {
+                Some(1)
+            } else if keycode == KEYCODE_UP && !has_mods {
+                Some(-1)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(delta) = cycle_delta {
+            let len = active.suggestions.len();
+            active.selected_idx = if delta > 0 {
+                (active.selected_idx + 1) % len
+            } else {
+                (active.selected_idx + len - 1) % len
+            };
+            let idx = active.selected_idx;
+            let text = active.suggestions[idx].clone();
+            let rect = active.rect;
+            let accept_key = st.user_config.parsed_accept_key();
+            if let Some(mtm) = MainThreadMarker::new() {
+                st.ui.show(mtm, rect, &text, accept_key, idx, len);
+            }
+            daemon_log(&format!("cycled [{}/{}]: {:?}", idx + 1, len, text));
+            swallow = true;
+            return;
+        }
+
         if st.user_config.parsed_accept_key().matches_keycode(keycode) && !has_mods {
             let pid = active.pid;
-            let text = active.text.clone();
+            let text = active.suggestions[active.selected_idx].clone();
             let key = active.key.clone();
             st.dismissed.insert(key);
             st.active = None;
@@ -427,16 +576,19 @@ extern "C" fn event_tap_callback(
         } else if (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL)) == 0 {
             st.ui.hide();
             st.active = None;
-            st.suppress_until_empty_check = 2;
         }
     });
+
+    if let Some(delay) = recheck_delay {
+        schedule_refresh(delay);
+    }
 
     if let Some((pid, text)) = to_insert {
         if let Some(composer) = ax::inspect_composer(pid) {
             let ok = ax::insert_into_composer(&composer, &text);
-            daemon_log(&format!("Tab accepted (inserted={}): {:?}", ok, text));
+            daemon_log(&format!("Accepted (inserted={}): {:?}", ok, text));
         } else {
-            daemon_log("Tab accepted but composer not found");
+            daemon_log("Accepted but composer not found");
         }
     }
 
@@ -447,28 +599,33 @@ extern "C" fn event_tap_callback(
     }
 }
 
-fn poll_tick(mtm: MainThreadMarker) {
+fn ensure_observer_attached(st: &mut DaemonState, pid: i32) {
+    if st.ax_observer.as_ref().map(|o| o.pid) == Some(pid) {
+        return;
+    }
+    st.ax_observer = ax::attach_ax_observer(pid, ax_observer_callback);
+    if st.ax_observer.is_some() {
+        daemon_log(&format!("AXObserver attached to Antigravity pid={}", pid));
+    }
+}
+
+fn refresh_overlay(mtm: MainThreadMarker) {
     STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ref mut st) = *borrow else {
             return;
         };
+        st.pending_timer = None;
 
-        if st.suppress_until_empty_check > 0 {
-            st.suppress_until_empty_check -= 1;
-            return;
-        }
-
+        // Reload state.json if mtime changed
         let sp = state_path();
-        if let Ok(meta) = fs::metadata(&sp) {
-            if let Ok(mtime) = meta.modified() {
-                if st.state_mtime != Some(mtime) {
-                    st.ghost_state = load_state();
-                    st.state_mtime = Some(mtime);
-                }
-            }
+        let st_mtime = fs::metadata(&sp).ok().and_then(|m| m.modified().ok());
+        if st.state_mtime != st_mtime {
+            st.ghost_state = load_state();
+            st.state_mtime = st_mtime;
         }
 
+        // Reload config.json if mtime changed
         let cp = config_path();
         let cfg_mtime = fs::metadata(&cp).ok().and_then(|m| m.modified().ok());
         if st.config_mtime != cfg_mtime {
@@ -483,15 +640,12 @@ fn poll_tick(mtm: MainThreadMarker) {
             return;
         };
 
+        ensure_observer_attached(st, pid);
+
         if !ax::is_topmost_on_screen_window(pid) {
             st.ui.hide();
             st.active = None;
             return;
-        }
-
-        if st.enabled_pid != Some(pid) {
-            ax::enable_manual_accessibility(pid);
-            st.enabled_pid = Some(pid);
         }
 
         let Some(composer) = ax::inspect_composer(pid) else {
@@ -517,8 +671,14 @@ fn poll_tick(mtm: MainThreadMarker) {
             return;
         };
 
-        // Never show a suggestion while the agent is actively running (except explicit set-test)
         if composer.is_agent_running && entry.conversation_id != "test" {
+            st.ui.hide();
+            st.active = None;
+            return;
+        }
+
+        let suggestions = entry.ranked_list();
+        if suggestions.is_empty() {
             st.ui.hide();
             st.active = None;
             return;
@@ -531,31 +691,137 @@ fn poll_tick(mtm: MainThreadMarker) {
             return;
         }
 
-        let text = entry.text.clone();
+        // Preserve currently cycled index if the same suggestion batch is still active
+        let selected_idx = st
+            .active
+            .as_ref()
+            .filter(|a| a.key == key && a.selected_idx < suggestions.len())
+            .map(|a| a.selected_idx)
+            .unwrap_or(0);
+
+        let text = suggestions[selected_idx].clone();
+        let total = suggestions.len();
         let accept_key = st.user_config.parsed_accept_key();
-        st.ui.show(mtm, composer.rect, &text, accept_key);
-        st.active = Some(ActiveSuggestion { pid, text, key });
+        st.ui
+            .show(mtm, composer.rect, &text, accept_key, selected_idx, total);
+        st.active = Some(ActiveSuggestion {
+            pid,
+            rect: composer.rect,
+            suggestions,
+            selected_idx,
+            key,
+        });
+    });
+}
+
+/// Zero-CPU kernel kqueue watcher for state.json and config.json directory mutations.
+/// Wakes the main CFRunLoop only when a file is actually created/renamed/written.
+fn start_kqueue_watcher(main_rl: CFRunLoopRef, wakeup_source: CFRunLoopSourceRef) {
+    let rl_addr = main_rl as usize;
+    let src_addr = wakeup_source as usize;
+
+    std::thread::spawn(move || {
+        let cache = cache_dir();
+        let _ = fs::create_dir_all(&cache);
+        let cfg_dir = config_path()
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(cache_dir);
+        let _ = fs::create_dir_all(&cfg_dir);
+
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            daemon_log("kqueue() failed; file watcher disabled");
+            return;
+        }
+
+        let mut fds = Vec::new();
+        for dir in [&cache, &cfg_dir] {
+            if let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) {
+                let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_EVTONLY) };
+                if fd >= 0 {
+                    fds.push(fd);
+                    let ev = libc::kevent {
+                        ident: fd as usize,
+                        filter: libc::EVFILT_VNODE,
+                        flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
+                        fflags: libc::NOTE_WRITE
+                            | libc::NOTE_RENAME
+                            | libc::NOTE_EXTEND
+                            | libc::NOTE_ATTRIB,
+                        data: 0,
+                        udata: ptr::null_mut(),
+                    };
+                    unsafe {
+                        libc::kevent(kq, &ev, 1, ptr::null_mut(), 0, ptr::null());
+                    }
+                }
+            }
+        }
+
+        if fds.is_empty() {
+            unsafe { libc::close(kq) };
+            return;
+        }
+
+        let mut out_ev: libc::kevent = unsafe { std::mem::zeroed() };
+        loop {
+            let n = unsafe { libc::kevent(kq, ptr::null(), 0, &mut out_ev, 1, ptr::null()) };
+            if n > 0 {
+                unsafe {
+                    CFRunLoopSourceSignal(src_addr as CFRunLoopSourceRef);
+                    CFRunLoopWakeUp(rl_addr as CFRunLoopRef);
+                }
+            } else if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+        }
+
+        for fd in fds {
+            unsafe { libc::close(fd) };
+        }
+        unsafe { libc::close(kq) };
     });
 }
 
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "AgyGhostPollTarget"]
-    struct PollTarget;
+    #[name = "AgyGhostEventTarget"]
+    struct EventTarget;
 
-    unsafe impl NSObjectProtocol for PollTarget {}
+    unsafe impl NSObjectProtocol for EventTarget {}
 
-    impl PollTarget {
-        #[unsafe(method(tick:))]
-        fn tick(&self, _timer: &NSTimer) {
+    impl EventTarget {
+        #[unsafe(method(onRefreshTimer:))]
+        fn on_refresh_timer(&self, _timer: &NSTimer) {
             let mtm = MainThreadMarker::from(self);
-            poll_tick(mtm);
+            refresh_overlay(mtm);
+        }
+
+        #[unsafe(method(onWorkspaceEvent:))]
+        fn on_workspace_event(&self, _notif: &NSNotification) {
+            // Immediate pass + settle pass for Space transitions / window activation
+            if ax::frontmost_antigravity_pid().is_none() {
+                STATE.with(|cell| {
+                    if let Some(ref mut st) = *cell.borrow_mut() {
+                        st.ui.hide();
+                        st.active = None;
+                        st.last_window_title.clear();
+                    }
+                });
+            } else {
+                schedule_refresh(0.06);
+            }
         }
     }
 );
 
-impl PollTarget {
+impl EventTarget {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         unsafe { msg_send![mtm.alloc::<Self>(), init] }
     }
@@ -563,7 +829,9 @@ impl PollTarget {
 
 pub fn run_daemon() {
     if !ax::prompt_accessibility_if_untrusted() {
-        daemon_log("Waiting for macOS Accessibility permission (AXIsProcessTrusted=false, prompted user)...");
+        daemon_log(
+            "Waiting for macOS Accessibility permission (AXIsProcessTrusted=false, prompted user)...",
+        );
         while !ax::is_trusted() {
             std::thread::sleep(std::time::Duration::from_secs(2));
         }
@@ -595,17 +863,58 @@ pub fn run_daemon() {
         std::process::exit(1);
     }
 
+    let main_rl = unsafe { CFRunLoopGetCurrent() };
     unsafe {
         let src = CFMachPortCreateRunLoopSource(ptr::null(), tap, 0);
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
+        CFRunLoopAddSource(main_rl, src, kCFRunLoopCommonModes);
         CGEventTapEnable(tap, true);
         CFRelease(src);
+    }
+
+    // Create CFRunLoopSource (v0) so the kernel kqueue thread wakes the main thread with 0% CPU
+    let mut ctx = CFRunLoopSourceContext {
+        version: 0,
+        info: ptr::null_mut(),
+        retain: None,
+        release: None,
+        copy_description: None,
+        equal: None,
+        hash: None,
+        schedule: None,
+        cancel: None,
+        perform: Some(kqueue_wakeup_perform),
+    };
+    let wakeup_src = unsafe { CFRunLoopSourceCreate(ptr::null(), 0, &mut ctx) };
+    unsafe {
+        CFRunLoopAddSource(main_rl, wakeup_src, kCFRunLoopCommonModes);
+    }
+
+    let target = EventTarget::new(mtm);
+    let nc = NSWorkspace::sharedWorkspace().notificationCenter();
+    unsafe {
+        for name in [
+            NSWorkspaceDidActivateApplicationNotification,
+            NSWorkspaceDidDeactivateApplicationNotification,
+            NSWorkspaceActiveSpaceDidChangeNotification,
+            NSWorkspaceDidHideApplicationNotification,
+            NSWorkspaceDidUnhideApplicationNotification,
+            NSWorkspaceDidLaunchApplicationNotification,
+        ] {
+            nc.addObserver_selector_name_object(
+                &target,
+                objc2::sel!(onWorkspaceEvent:),
+                Some(name),
+                None,
+            );
+        }
     }
 
     let initial_state = load_state();
     let initial_mtime = fs::metadata(state_path()).ok().and_then(|m| m.modified().ok());
     let initial_cfg = load_config();
     let initial_cfg_mtime = fs::metadata(config_path()).ok().and_then(|m| m.modified().ok());
+    let initial_observer = ax::any_antigravity_pid()
+        .and_then(|pid| ax::attach_ax_observer(pid, ax_observer_callback));
 
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(DaemonState {
@@ -614,33 +923,27 @@ pub fn run_daemon() {
             state_mtime: initial_mtime,
             user_config: initial_cfg,
             config_mtime: initial_cfg_mtime,
-            enabled_pid: None,
+            ax_observer: initial_observer,
             last_window_title: String::new(),
             dismissed: HashSet::new(),
             active: None,
             tap_port: tap,
-            suppress_until_empty_check: 0,
+            event_target: target,
+            pending_timer: None,
         });
     });
 
-    let target = PollTarget::new(mtm);
-    let _timer = unsafe {
-        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-            0.12,
-            &target,
-            objc2::sel!(tick:),
-            None,
-            true,
-        )
-    };
+    start_kqueue_watcher(main_rl, wakeup_src);
+    crate::worker::start_worker_thread();
 
     daemon_log(&format!(
-        "daemon started (pid={}, dark_mode={})",
+        "daemon started [event-driven AXObserver+kqueue] (pid={}, dark_mode={})",
         std::process::id(),
         STATE.with(|c| c.borrow().as_ref().map(|s| s.ui.dark_mode).unwrap_or(false))
     ));
 
-    crate::worker::start_worker_thread();
+    // One initial check on startup (zero repeating timer afterwards)
+    schedule_refresh(0.05);
 
     app.run();
 }

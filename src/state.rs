@@ -9,10 +9,49 @@ pub const MAX_AGE_SECS: u64 = 1800; // default 30 minutes
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SuggestionEntry {
+    /// Primary suggestion (always kept in sync with `suggestions[0]` for backward compatibility)
     pub text: String,
+    /// Up to 3 ranked follow-up suggestions (most likely first)
+    #[serde(default)]
+    pub suggestions: Vec<String>,
     pub conversation_id: String,
     pub window_title: Option<String>,
     pub updated_at: u64,
+}
+
+impl SuggestionEntry {
+    pub fn from_suggestions(
+        mut suggestions: Vec<String>,
+        conversation_id: String,
+        window_title: Option<String>,
+        updated_at: u64,
+    ) -> Option<Self> {
+        suggestions.retain(|s| !s.trim().is_empty());
+        suggestions.truncate(3);
+        let primary = suggestions.first()?.clone();
+        Some(Self {
+            text: primary,
+            suggestions,
+            conversation_id,
+            window_title,
+            updated_at,
+        })
+    }
+
+    /// Returns all non-empty suggestions in ranked order (at least 1 if entry is valid).
+    pub fn ranked_list(&self) -> Vec<String> {
+        if !self.suggestions.is_empty() {
+            return self.suggestions.clone();
+        }
+        if !self.text.trim().is_empty() {
+            return vec![self.text.clone()];
+        }
+        Vec::new()
+    }
+
+    pub fn has_suggestions(&self) -> bool {
+        !self.suggestions.is_empty() || !self.text.trim().is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -45,10 +84,6 @@ pub fn now_secs() -> u64 {
 }
 
 pub fn normalize_title(title: &str) -> String {
-    // Antigravity window titles look like:
-    //   "My Chat Title - Project - Antigravity"
-    //   "Building AI Follow-Up Pro..."
-    //   "Building AI Follow-Up Prompts"
     let t = title.trim();
     let base = t.split(" - ").next().unwrap_or(t).trim();
     base.trim_end_matches("...")
@@ -64,7 +99,6 @@ pub fn titles_match(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    // Handle ellipsis truncation in macOS window titles (e.g., "building ai follow-up pro" vs "building ai follow-up prompts")
     let min_len = a.len().min(b.len());
     min_len >= 8 && (a.starts_with(b) || b.starts_with(a))
 }
@@ -98,7 +132,6 @@ pub fn save_suggestion(entry: SuggestionEntry) -> std::io::Result<()> {
     if let Some(ref title) = entry.window_title {
         let key = normalize_title(title);
         if !key.is_empty() {
-            // Remove older truncated/duplicate keys belonging to the same conversation
             state
                 .by_title
                 .retain(|k, v| v.conversation_id != entry.conversation_id && !titles_match(k, &key));
@@ -157,13 +190,12 @@ pub fn pick_suggestion_at_with_age<'a>(
     let key = normalize_title(window_title);
 
     if !key.is_empty() {
-        // Pick the newest matching entry across exact + prefix-truncated keys
         let best = state
             .by_title
             .iter()
             .filter(|(k, entry)| {
                 now.saturating_sub(entry.updated_at) <= max_age
-                    && !entry.text.is_empty()
+                    && entry.has_suggestions()
                     && titles_match(k, &key)
             })
             .max_by_key(|(_, entry)| entry.updated_at)
@@ -174,9 +206,8 @@ pub fn pick_suggestion_at_with_age<'a>(
         }
     }
 
-    // Fallback to latest only if generated very recently (within 60s) and title is generic/unknown
     if let Some(ref latest) = state.latest {
-        if !latest.text.is_empty()
+        if latest.has_suggestions()
             && now.saturating_sub(latest.updated_at) <= 60
             && (latest.window_title.is_none()
                 || key.is_empty()
@@ -212,24 +243,27 @@ mod tests {
         let mut st = GhostState::default();
         st.by_title.insert(
             "building ai follow-up pro".into(),
-            SuggestionEntry {
-                text: "old".into(),
-                conversation_id: "1".into(),
-                window_title: Some("Building AI Follow-Up Pro...".into()),
-                updated_at: 1000,
-            },
+            SuggestionEntry::from_suggestions(
+                vec!["old".into()],
+                "1".into(),
+                Some("Building AI Follow-Up Pro...".into()),
+                1000,
+            )
+            .unwrap(),
         );
         st.by_title.insert(
             "building ai follow-up prompts".into(),
-            SuggestionEntry {
-                text: "new".into(),
-                conversation_id: "1".into(),
-                window_title: Some("Building AI Follow-Up Prompts".into()),
-                updated_at: 1050,
-            },
+            SuggestionEntry::from_suggestions(
+                vec!["new 1".into(), "new 2".into(), "new 3".into()],
+                "1".into(),
+                Some("Building AI Follow-Up Prompts".into()),
+                1050,
+            )
+            .unwrap(),
         );
         let picked = pick_suggestion_at(&st, "Building AI Follow-Up Pro...", 1060).unwrap();
-        assert_eq!(picked.text, "new");
+        assert_eq!(picked.text, "new 1");
+        assert_eq!(picked.ranked_list(), vec!["new 1", "new 2", "new 3"]);
     }
 
     #[test]
@@ -237,14 +271,22 @@ mod tests {
         let mut st = GhostState::default();
         st.by_title.insert(
             "building ai follow-up prompts".into(),
-            SuggestionEntry {
-                text: "check logs".into(),
-                conversation_id: "1".into(),
-                window_title: Some("Building AI Follow-Up Prompts".into()),
-                updated_at: 1050,
-            },
+            SuggestionEntry::from_suggestions(
+                vec!["check logs".into()],
+                "1".into(),
+                Some("Building AI Follow-Up Prompts".into()),
+                1050,
+            )
+            .unwrap(),
         );
         st.latest = st.by_title.values().next().cloned();
         assert!(pick_suggestion_at(&st, "Design Pendente Personalizzato", 1060).is_none());
+    }
+
+    #[test]
+    fn backward_compatible_legacy_state_entry() {
+        let legacy = r#"{"text":"Run tests","conversation_id":"1","window_title":"Test","updated_at":100}"#;
+        let entry: SuggestionEntry = serde_json::from_str(legacy).unwrap();
+        assert_eq!(entry.ranked_list(), vec!["Run tests"]);
     }
 }

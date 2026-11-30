@@ -2,11 +2,7 @@
 
 Codex / Claude-style **`Tab`-to-accept ghost follow-up prompts** for the **Google Antigravity** macOS desktop app — built in native Rust + AppKit without patching or re-signing Antigravity.
 
-### Before pressing `Tab` (ghost suggestion inside empty composer)
-![Ghost prompt overlay inside Antigravity](assets/demo-ghost.png)
-
-### After pressing `Tab` (inserted natively, clipboard untouched, ready to edit or send)
-![Prompt accepted after pressing Tab](assets/demo-accepted.png)
+![Live demo: cycling 3 ranked ghost suggestions with Shift+Tab and accepting with Tab](assets/demo.gif)
 
 ---
 
@@ -14,17 +10,19 @@ Codex / Claude-style **`Tab`-to-accept ghost follow-up prompts** for the **Googl
 
 Both Codex and Claude desktop apps predict your most likely next prompt in subtle grey ghost text inside the empty composer so you can press `Tab` to insert it. Google Antigravity doesn't have this built in yet.
 
-`agy-ghost-prompt` adds it cleanly using Antigravity's official lifecycle hooks (`Stop` + `PreInvocation`), a pre-warmed `agy` CLI `stream-json` worker, and a tiny native macOS overlay daemon (~600 KB Rust binary, zero Dock icon).
+`agy-ghost-prompt` adds it cleanly using Antigravity's official lifecycle hooks (`Stop` + `PreInvocation`), a pre-warmed `agy` CLI `stream-json` worker with `--json-schema`, and a zero-polling native macOS overlay daemon (~600 KB Rust binary, zero Dock icon, **0.0% idle CPU**).
 
 ## Features
 
+- **2–3 ranked suggestions with instant cycling** — generates up to 3 distinct follow-ups in one structured `--json-schema` call (`1/3 · ⇥ Tab`). Press **`Shift+Tab`** or **`↓` / `↑`** when the composer is empty to cycle through them, then **`Tab`** (or `→`) to insert.
+- **Zero-polling, 0.0% idle CPU** — driven entirely by native macOS `AXObserver` (`AXFocusedUIElementChanged`, `AXTitleChanged`, `AXValueChanged`, `AXWindowMoved`, `AXWindowResized`), `NSWorkspace` activation/Space notifications, and a kernel `kqueue` directory watcher for instant state/config updates.
 - **Native look & feel** — seamless click-through Cocoa `NSPanel` aligned pixel-for-pixel over Antigravity's composer (`Ask anything...`), automatically syncing with macOS Light/Dark mode.
 - **Fast (~1.5–2s) & zero extra API keys** — keeps a warm `agy --input-format stream-json` process (default `gemini-4-hydrogen-low`) behind a local Unix socket so it reuses your existing Antigravity login and prompt cache.
 - **Clipboard-free `Tab` insertion** — uses `CGEventKeyboardSetUnicodeString` to insert text directly into Electron/React without touching your clipboard or clipboard history.
 - **Language-aware** — matches the language you use in each chat (e.g. English, Italian, Spanish, etc.) by anchoring on your recent user turns, even if code or assistant replies mix languages.
 - **Per-conversation isolation** — resolves exact conversation titles directly from Antigravity's local `conversation_summaries.db` (via native `libsqlite3` FFI, immune to `~/.sqliterc`) and skips subagent turns so concurrent chats never cross-contaminate.
-- **Space & focus safe** — checks `CGWindowListCopyWindowInfo` z-order (never floats over other apps/Spaces), hides immediately while you type, hides when an agent is running (`PreInvocation` + toolbar `Cancel` detection), and ignores `Tab` if another field or menu is focused.
-- **Update-proof** — never touches `/Applications/Antigravity.app`.
+- **Space & focus safe** — checks `CGWindowListCopyWindowInfo` z-order (never floats over other apps/Spaces), hides immediately while typing, hides while an agent is running (`PreInvocation` + toolbar `Cancel` detection), and ignores `Tab` if another field or menu is focused.
+- **Update-proof** — never modifies `/Applications/Antigravity.app`.
 
 ---
 
@@ -37,17 +35,21 @@ Antigravity turn ends
   Stop hook (~2ms) ──► Unix socket (~/.cache/agy-ghost-prompt/worker.sock)
                                 │
                                 ▼
-                   Warm `agy` stream-json worker (gemini-4-hydrogen-low)
-                                │  (~1.5–2s, prompt-cached)
-                                ▼
-                   ~/.cache/agy-ghost-prompt/state.json (keyed by chat title)
+             Warm `agy` stream-json + --json-schema worker
+                     (gemini-4-hydrogen-low, ~1.5s)
                                 │
                                 ▼
-            AgyGhostPrompt.app daemon (AppKit NSPanel + CGEventTap)
-              • Shows light-grey ghost text + `⇥ Tab` over empty composer
-              • Tab → inserts text via Unicode CGEvent (clipboard untouched)
-              • Esc → dismisses   |   Typing → hides immediately
-              • PreInvocation hook / Enter → clears while agent is running
+            ~/.cache/agy-ghost-prompt/state.json (top 3 ranked)
+                                │
+                       kernel kqueue wakeup
+                                ▼
+       AgyGhostPrompt.app (AppKit NSPanel + AXObserver + CGEventTap)
+         • 0.0% idle CPU (no polling loop)
+         • Shows ghost text + `1/3 · ⇥ Tab` over empty composer
+         • Shift+Tab / ↑ / ↓ → cycle suggestions
+         • Tab (or Right) → inserts via Unicode CGEvent (clipboard untouched)
+         • Esc → dismisses  |  Typing → hides immediately
+         • PreInvocation hook / Cancel button / Enter → hides while running
 ```
 
 ---
@@ -60,19 +62,27 @@ Antigravity turn ends
   ```bash
   curl -fsSL https://antigravity.google/cli/install.sh | bash
   ```
-- **Rust toolchain** (`cargo`) to build from source
 
 ---
 
 ## Quick Install
 
+### Option A: Prebuilt macOS Universal Binary (no Rust needed)
+Download the latest `agy-ghost-prompt-*-macos-universal.tar.gz` from [GitHub Releases](https://github.com/korisame/agy-ghost-prompt/releases):
+
+```bash
+tar -xzf agy-ghost-prompt-*-macos-universal.tar.gz
+./agy-ghost-prompt install
+```
+
+### Option B: Build from source (requires Rust `cargo`)
 ```bash
 git clone https://github.com/korisame/agy-ghost-prompt.git
 cd agy-ghost-prompt
 ./install.sh
 ```
 
-What `./install.sh` (which runs `cargo build --release` + `agy-ghost-prompt install`) does:
+What `install` does:
 1. Installs `~/.local/bin/agy-ghost-prompt` and packages `~/Applications/AgyGhostPrompt.app` (`LSUIElement`, no Dock icon).
 2. Auto-detects any local Apple Development / Developer ID codesigning certificate in your Keychain so future rebuilds preserve Accessibility trust (falls back to ad-hoc signing otherwise).
 3. Safely merges the `agy-ghost-prompt` `Stop` and `PreInvocation` entries into `~/.gemini/config/hooks.json` without clobbering existing hooks.
@@ -87,9 +97,21 @@ launchctl kickstart -k gui/$(id -u)/com.agy-ghost-prompt.daemon
 
 ---
 
+## Keyboard Shortcuts (when ghost prompt is visible)
+
+| Key | Action |
+| --- | --- |
+| `Tab` (or `→` if configured) | Insert the highlighted follow-up into the composer (does not auto-send) |
+| `Shift+Tab` or `↓` | Cycle to next suggestion (`1/3 → 2/3 → 3/3`) |
+| `↑` | Cycle to previous suggestion |
+| `Esc` | Dismiss suggestion for the current turn |
+| Any character | Hide ghost text immediately and type normally |
+
+---
+
 ## Configuration
 
-Zero config is required. To customize, create `~/.config/agy-ghost-prompt/config.json` (reloaded live by the daemon — no restart needed):
+Zero config is required. To customize, create `~/.config/agy-ghost-prompt/config.json` (hot-reloaded live via `kqueue` — no restart needed):
 
 ```json
 {
@@ -117,10 +139,10 @@ Zero config is required. To customize, create `~/.config/agy-ghost-prompt/config
 ## CLI Commands
 
 ```bash
-agy-ghost-prompt install       # Install app bundle, hooks, and LaunchAgent
-agy-ghost-prompt uninstall     # Cleanly remove LaunchAgent, hooks, app, and cache
-agy-ghost-prompt status        # Inspect Accessibility trust, composer rect, and state
-agy-ghost-prompt set-test "…"  # Push a manual test suggestion to the active chat
+agy-ghost-prompt install                         # Install app bundle, hooks, and LaunchAgent
+agy-ghost-prompt uninstall                       # Cleanly remove LaunchAgent, hooks, app, and cache
+agy-ghost-prompt status                          # Inspect Accessibility trust, config, composer, and state
+agy-ghost-prompt set-test "One" "Two" "Three"    # Push 1–3 test suggestions to the active chat
 ```
 
 Logs live at `~/.cache/agy-ghost-prompt/daemon.log` and `~/.cache/agy-ghost-prompt/hook.log`.

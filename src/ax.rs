@@ -10,7 +10,12 @@ type CFStringRef = *const c_void;
 type CFArrayRef = *const c_void;
 type CFIndex = isize;
 pub type AXUIElementRef = *const c_void;
+pub type AXObserverRef = *mut c_void;
+pub type AXObserverCallback =
+    extern "C" fn(AXObserverRef, AXUIElementRef, CFStringRef, *mut c_void);
 type AXError = i32;
+type CFRunLoopRef = *mut c_void;
+type CFRunLoopSourceRef = *mut c_void;
 type CGEventRef = *const c_void;
 type CGEventSourceRef = *const c_void;
 
@@ -67,6 +72,10 @@ extern "C" {
     fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+    static kCFRunLoopCommonModes: CFStringRef;
+    fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+    fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -85,6 +94,18 @@ extern "C" {
         value: *mut CFTypeRef,
     ) -> AXError;
     fn AXValueGetValue(value: CFTypeRef, the_type: u32, value_ptr: *mut c_void) -> bool;
+    fn AXObserverCreate(
+        application: i32,
+        callback: AXObserverCallback,
+        out_observer: *mut AXObserverRef,
+    ) -> AXError;
+    fn AXObserverAddNotification(
+        observer: AXObserverRef,
+        element: AXUIElementRef,
+        notification: CFStringRef,
+        refcon: *mut c_void,
+    ) -> AXError;
+    fn AXObserverGetRunLoopSource(observer: AXObserverRef) -> CFRunLoopSourceRef;
 }
 
 const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
@@ -345,6 +366,80 @@ pub fn any_antigravity_pid() -> Option<i32> {
         }
     }
     None
+}
+
+pub struct OwnedAXObserver {
+    pub pid: i32,
+    observer: AXObserverRef,
+    app_el: AXUIElementRef,
+}
+
+impl Drop for OwnedAXObserver {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.observer.is_null() {
+                let src = AXObserverGetRunLoopSource(self.observer);
+                if !src.is_null() {
+                    CFRunLoopRemoveSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
+                }
+                CFRelease(self.observer as CFTypeRef);
+            }
+            if !self.app_el.is_null() {
+                CFRelease(self.app_el);
+            }
+        }
+    }
+}
+
+/// Attaches a native macOS AXObserver to Antigravity's application element on the current CFRunLoop.
+/// Delivers zero-polling notifications on focus, title, value, selection, move, and resize changes.
+pub fn attach_ax_observer(pid: i32, callback: AXObserverCallback) -> Option<OwnedAXObserver> {
+    enable_manual_accessibility(pid);
+    let mut observer: AXObserverRef = ptr::null_mut();
+    let err = unsafe { AXObserverCreate(pid, callback, &mut observer) };
+    if err != 0 || observer.is_null() {
+        return None;
+    }
+
+    let app_el = unsafe { AXUIElementCreateApplication(pid) };
+    if app_el.is_null() {
+        unsafe { CFRelease(observer as CFTypeRef) };
+        return None;
+    }
+
+    const NOTIFICATIONS: &[&str] = &[
+        "AXFocusedUIElementChanged",
+        "AXFocusedWindowChanged",
+        "AXMainWindowChanged",
+        "AXTitleChanged",
+        "AXWindowMoved",
+        "AXWindowResized",
+        "AXValueChanged",
+        "AXSelectedTextChanged",
+        "AXLayoutChanged",
+        "AXUIElementDestroyed",
+    ];
+
+    for notif in NOTIFICATIONS {
+        let k = cfstr(notif);
+        unsafe {
+            let _ = AXObserverAddNotification(observer, app_el, k, ptr::null_mut());
+            CFRelease(k);
+        }
+    }
+
+    unsafe {
+        let src = AXObserverGetRunLoopSource(observer);
+        if !src.is_null() {
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
+        }
+    }
+
+    Some(OwnedAXObserver {
+        pid,
+        observer,
+        app_el,
+    })
 }
 
 pub fn enable_manual_accessibility(pid: i32) {

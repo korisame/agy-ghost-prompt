@@ -45,6 +45,7 @@ const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
 const SQLITE_TRANSIENT: isize = -1;
 
 pub const INTERNAL_ENV: &str = "AGY_GHOST_PROMPT_INTERNAL";
+pub const SUGGESTIONS_SCHEMA: &str = r#"{"type":"object","properties":{"suggestions":{"type":"array","items":{"type":"string"},"maxItems":3}},"required":["suggestions"]}"#;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -269,23 +270,32 @@ pub fn extract_recent_dialogue(transcript_path: &str) -> Option<DialogueSnapshot
     })
 }
 
-pub fn clean_suggestion(raw: &str) -> Option<String> {
-    let max_chars = load_config().max_chars;
-    let first_line = raw
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())?
-        .to_string();
-
-    let cleaned = first_line
+pub fn clean_single_suggestion(raw: &str, max_chars: usize) -> Option<String> {
+    let trimmed = raw
+        .trim()
         .trim_matches('"')
         .trim_matches('\'')
         .trim_matches('`')
         .trim_start_matches("- ")
         .trim_start_matches("* ")
-        .trim_start_matches("• ")
-        .trim()
-        .to_string();
+        .trim_start_matches("• ");
+
+    // Strip optional numbered prefixes like "1. " or "2) "
+    let without_num = if trimmed.len() > 3
+        && trimmed.as_bytes()[0].is_ascii_digit()
+        && matches!(trimmed.as_bytes()[1], b'.' | b')')
+        && trimmed.as_bytes()[2] == b' '
+    {
+        trimmed[3..].trim()
+    } else {
+        trimmed
+    };
+
+    let cleaned = without_num
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim_matches('`')
+        .trim();
 
     if cleaned.is_empty()
         || cleaned.eq_ignore_ascii_case("NONE")
@@ -295,7 +305,75 @@ pub fn clean_suggestion(raw: &str) -> Option<String> {
         return None;
     }
 
-    Some(truncate_chars(&cleaned, max_chars))
+    Some(truncate_chars(cleaned, max_chars))
+}
+
+fn push_unique_suggestions(raw_items: &[String], max_chars: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw_items {
+        if let Some(c) = clean_single_suggestion(item, max_chars) {
+            if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&c)) {
+                out.push(c);
+                if out.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct SuggestionsPayload {
+    #[serde(default)]
+    suggestions: Vec<String>,
+}
+
+/// Parses 1-3 ranked suggestions from `agy`'s `--json-schema` structured_output
+/// (with graceful fallback to JSON embedded in raw text or plain lines).
+pub fn parse_suggestions(
+    structured_output: Option<&serde_json::Value>,
+    raw_response: &str,
+) -> Vec<String> {
+    let max_chars = load_config().max_chars;
+
+    // 1. Primary: structured_output enforced by `agy --json-schema`
+    if let Some(val) = structured_output {
+        if let Ok(parsed) = serde_json::from_value::<SuggestionsPayload>(val.clone()) {
+            let cleaned = push_unique_suggestions(&parsed.suggestions, max_chars);
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+            // If schema explicitly returned empty array `{"suggestions": []}`, respect NONE
+            if val.get("suggestions").is_some() {
+                return Vec::new();
+            }
+        }
+    }
+
+    // 2. Fallback: find last JSON object `{"suggestions": [...]}` inside raw text
+    if let Some(start) = raw_response.rfind("{\"suggestions\"") {
+        if let Some(rel_end) = raw_response[start..].find('}') {
+            let slice = &raw_response[start..=start + rel_end];
+            if let Ok(parsed) = serde_json::from_str::<SuggestionsPayload>(slice) {
+                return push_unique_suggestions(&parsed.suggestions, max_chars);
+            }
+        }
+    }
+
+    // 3. Fallback: parse non-empty lines (ignoring JSON/fence noise)
+    let lines: Vec<String> = raw_response
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("```") && !l.starts_with('{') && !l.starts_with('}'))
+        .map(String::from)
+        .collect();
+    push_unique_suggestions(&lines, max_chars)
+}
+
+#[allow(dead_code)]
+pub fn clean_suggestion(raw: &str) -> Option<String> {
+    parse_suggestions(None, raw).into_iter().next()
 }
 
 pub fn resolve_agy_bin() -> String {
@@ -487,19 +565,26 @@ pub fn build_prompt(snap: &DialogueSnapshot, warm_session: bool) -> String {
         ""
     };
     format!(
-        "{}You are predicting the single most likely next message the USER will type into the chat composer right now, like Codex/Claude ghost-text autocomplete.\n\
+        "{}You are predicting the top 3 most likely next messages the USER will type into the chat composer right now, ranked from most likely (#1) to third most likely (#3), like Codex/Claude ghost-text autocomplete.\n\
          Rules:\n\
-         - Write from the USER's perspective (an actionable command, confirmation, or short follow-up question the user would send to the assistant — NEVER a question from the assistant to the user).\n\
-         - CRITICAL LANGUAGE RULE: Look at the user's recent messages below (\"{}\"). Detect the exact language the user writes in this chat (e.g. Italian vs English) and write your predicted follow-up STRICTLY in THAT SAME language — even if code, file names, or the assistant's reply contain another language.\n\
-         - Match the user's casual/direct tone.\n\
-         - One short line, ideally 4 to 14 words (max 95 characters).\n\
-         - Output ONLY the raw prompt text. No quotes, no markdown, no bullets, no explanation.\n\
-         - If no natural follow-up exists, output exactly NONE.\n\n\
+         - Write every suggestion from the USER's perspective (an actionable command, direct answer/confirmation, or short follow-up question the user would send to the assistant — NEVER a question from the assistant to the user).\n\
+         - Make the 3 suggestions genuinely distinct: #1 = most likely immediate next action or direct answer; #2 = strong alternative or refinement; #3 = natural verification, diff check, or follow-up question.\n\
+         - CRITICAL LANGUAGE RULE: Look at the user's recent messages below (\"{}\"). Detect the exact language the user writes in this chat (e.g. Italian vs English) and write ALL suggestions STRICTLY in THAT SAME language — even if code, file names, or the assistant's reply contain another language.\n\
+         - Match the user's casual/direct tone. Each suggestion should be one concise line (4 to 14 words, max 95 characters), with no markdown or bullets.\n\
+         - Respond ONLY with a raw JSON object matching {{\"suggestions\":[\"...\",\"...\",\"...\"]}} (no prose, no code fences). If no natural follow-up exists, output {{\"suggestions\":[]}}.\n\n\
          Recent conversation:\n{}",
         prefix,
         snap.recent_user_messages,
         snap.dialogue
     )
+}
+
+#[derive(Debug, Deserialize)]
+struct PrintJsonOutput {
+    #[serde(default)]
+    response: String,
+    #[serde(default)]
+    structured_output: Option<serde_json::Value>,
 }
 
 pub fn run_generate(conversation_id: &str, transcript_path: &str) {
@@ -547,8 +632,10 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
         .arg("--model")
         .arg(&model)
         .arg("--disable-slash-commands")
+        .arg("--json-schema")
+        .arg(SUGGESTIONS_SCHEMA)
         .arg("--output-format")
-        .arg("text")
+        .arg("json")
         .arg("--print-timeout")
         .arg("25s")
         .arg("-p")
@@ -569,25 +656,32 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
     match output {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
-            if let Some(suggestion) = clean_suggestion(&stdout) {
-                let entry = SuggestionEntry {
-                    text: suggestion.clone(),
-                    conversation_id: conversation_id.to_string(),
-                    window_title: window_title.clone(),
-                    updated_at: now_secs(),
-                };
+            let suggestions = if let Ok(parsed) = serde_json::from_str::<PrintJsonOutput>(&stdout) {
+                parse_suggestions(parsed.structured_output.as_ref(), &parsed.response)
+            } else {
+                parse_suggestions(None, &stdout)
+            };
+
+            if let Some(entry) = SuggestionEntry::from_suggestions(
+                suggestions.clone(),
+                conversation_id.to_string(),
+                window_title.clone(),
+                now_secs(),
+            ) {
                 if let Err(e) = save_suggestion(entry) {
                     append_log(&format!("save_suggestion error: {}", e));
                 } else {
                     append_log(&format!(
-                        "saved suggestion ({:?}): {:?}",
-                        window_title, suggestion
+                        "saved {} suggestion(s) ({:?}): {:?}",
+                        suggestions.len(),
+                        window_title,
+                        suggestions
                     ));
                 }
             } else {
                 let _ = clear_suggestion(conversation_id, window_title.as_deref());
                 append_log(&format!(
-                    "cleared/no suggestion for {:?} (raw: {:?})",
+                    "cleared/no suggestions for {:?} (raw: {:?})",
                     window_title,
                     stdout.trim()
                 ));
@@ -615,6 +709,30 @@ mod tests {
     fn strips_user_request_tags() {
         let raw = "<USER_REQUEST>\nfix the build\n</USER_REQUEST>\n<ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>";
         assert_eq!(strip_user_tags(raw), "fix the build");
+    }
+
+    #[test]
+    fn parses_structured_and_fallback_suggestions() {
+        let structured = serde_json::json!({
+            "suggestions": [
+                "Run cargo test now",
+                "Push to GitHub",
+                "Show me the diff"
+            ]
+        });
+        assert_eq!(
+            parse_suggestions(Some(&structured), ""),
+            vec!["Run cargo test now", "Push to GitHub", "Show me the diff"]
+        );
+
+        let empty_structured = serde_json::json!({ "suggestions": [] });
+        assert!(parse_suggestions(Some(&empty_structured), "ignore prose").is_empty());
+
+        let raw_embedded = "some preamble\n{\"suggestions\":[\"1. Check logs\",\"Check logs\",\"Add tests\"]}";
+        assert_eq!(
+            parse_suggestions(None, raw_embedded),
+            vec!["Check logs", "Add tests"]
+        );
     }
 
     #[test]

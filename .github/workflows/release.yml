@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-universal:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build Apple Silicon (arm64) binary
+        run: cargo build --release --locked --target aarch64-apple-darwin
+
+      - name: Build Intel (x86_64) binary
+        run: cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Create macOS universal binary and release archives
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist/universal dist/arm64
+
+          lipo -create \
+            target/aarch64-apple-darwin/release/agy-ghost-prompt \
+            target/x86_64-apple-darwin/release/agy-ghost-prompt \
+            -output dist/universal/agy-ghost-prompt
+          chmod +x dist/universal/agy-ghost-prompt
+          cp README.md LICENSE dist/universal/
+
+          cp target/aarch64-apple-darwin/release/agy-ghost-prompt dist/arm64/agy-ghost-prompt
+          chmod +x dist/arm64/agy-ghost-prompt
+          cp README.md LICENSE dist/arm64/
+
+          tar -C dist/universal -czf "dist/agy-ghost-prompt-${TAG}-macos-universal.tar.gz" agy-ghost-prompt README.md LICENSE
+          tar -C dist/arm64 -czf "dist/agy-ghost-prompt-${TAG}-macos-arm64.tar.gz" agy-ghost-prompt README.md LICENSE
+
+          (cd dist && shasum -a 256 *.tar.gz > checksums-sha256.txt)
+          cat dist/checksums-sha256.txt
+          file dist/universal/agy-ghost-prompt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/agy-ghost-prompt-*-macos-universal.tar.gz
+            dist/agy-ghost-prompt-*-macos-arm64.tar.gz
+            dist/checksums-sha256.txt

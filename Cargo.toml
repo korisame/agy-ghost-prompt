@@ -1,6 +1,6 @@
 [package]
 name = "agy-ghost-prompt"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Codex/Claude-style Tab-to-accept ghost follow-up prompt suggestions for Google Antigravity on macOS"
 license = "MIT"
@@ -9,10 +9,11 @@ keywords = ["antigravity", "macos", "accessibility", "autocomplete", "ai"]
 categories = ["command-line-utilities", "os::macos-apis"]
 
 [dependencies]
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSDictionary", "NSGeometry", "NSThread", "NSRunLoop", "NSTimer", "NSDate", "NSProcessInfo"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSDictionary", "NSGeometry", "NSThread", "NSRunLoop", "NSTimer", "NSDate", "NSProcessInfo", "NSNotification"] }
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
     "NSRunningApplication",

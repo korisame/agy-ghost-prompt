@@ -123,20 +123,31 @@ fn main() {
         "daemon" => overlay::run_daemon(),
         "status" => run_status(),
         "set-test" => {
-            let text = args[2..].join(" ");
-            if text.is_empty() {
-                eprintln!("set-test requires suggestion text");
+            if args.len() < 3 {
+                eprintln!("set-test requires 1 to 3 suggestion strings (separate multiple args or use ||)");
                 std::process::exit(1);
             }
+            let suggestions: Vec<String> = if args.len() > 3 {
+                args[2..].to_vec()
+            } else {
+                args[2]
+                    .split("||")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            };
             let title = ax::get_active_window_title();
-            let entry = state::SuggestionEntry {
-                text: text.clone(),
-                conversation_id: "test".to_string(),
-                window_title: title.clone(),
-                updated_at: state::now_secs(),
+            let Some(entry) = state::SuggestionEntry::from_suggestions(
+                suggestions.clone(),
+                "test".to_string(),
+                title.clone(),
+                state::now_secs(),
+            ) else {
+                eprintln!("set-test requires non-empty suggestion text");
+                std::process::exit(1);
             };
             state::save_suggestion(entry).expect("save_suggestion failed");
-            println!("Saved test suggestion for {:?}: {:?}", title, text);
+            println!("Saved test suggestion(s) for {:?}: {:?}", title, suggestions);
         }
         _ => {
             print_usage();

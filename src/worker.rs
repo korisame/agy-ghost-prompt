@@ -1,7 +1,7 @@
 use crate::config::load_config;
 use crate::hook::{
-    append_log, build_prompt, clean_suggestion, extract_recent_dialogue, resolve_agy_bin,
-    resolve_conversation_meta, INTERNAL_ENV,
+    append_log, build_prompt, extract_recent_dialogue, parse_suggestions, resolve_agy_bin,
+    resolve_conversation_meta, INTERNAL_ENV, SUGGESTIONS_SCHEMA,
 };
 use crate::state::{cache_dir, clear_suggestion, now_secs, save_suggestion, SuggestionEntry};
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,8 @@ struct StreamResult {
     status: String,
     #[serde(default)]
     response: String,
+    #[serde(default)]
+    structured_output: Option<serde_json::Value>,
 }
 
 pub fn socket_path() -> PathBuf {
@@ -78,6 +80,8 @@ impl WarmAgy {
                 "--model",
                 &model,
                 "--disable-slash-commands",
+                "--json-schema",
+                SUGGESTIONS_SCHEMA,
                 "--input-format",
                 "stream-json",
                 "--output-format",
@@ -99,13 +103,13 @@ impl WarmAgy {
             model: model.clone(),
         };
 
-        // Pre-warm runtime + prompt cache immediately so first real turn is ~1.5s
-        let _ = w.ask("Reply with ONLY the word: ready");
+        // Pre-warm runtime + prompt cache immediately so first real turn is ~1.5-2s
+        let _ = w.ask("Reply ONLY with raw JSON: {\"suggestions\":[]}");
         append_log(&format!("warm worker ready (model={})", model));
         Some(w)
     }
 
-    fn ask(&mut self, prompt: &str) -> Option<String> {
+    fn ask(&mut self, prompt: &str) -> Option<(Option<serde_json::Value>, String)> {
         let payload = serde_json::json!({
             "event": "user",
             "message": { "content": prompt }
@@ -130,7 +134,7 @@ impl WarmAgy {
                 self.turns += 1;
                 let res = env.result?;
                 if res.status == "SUCCESS" {
-                    return Some(res.response);
+                    return Some((res.structured_output, res.response));
                 }
                 return None;
             }
@@ -190,7 +194,6 @@ fn process_job(warm: &mut Option<WarmAgy>, job: &WorkerJob) {
 
     let prompt = build_prompt(&snap, true);
 
-    // Ensure warm child exists, matches current configured model, and hasn't exceeded turn limit
     if warm
         .as_ref()
         .map(|w| w.turns >= MAX_TURNS_PER_SESSION || w.model != cfg.model)
@@ -199,15 +202,13 @@ fn process_job(warm: &mut Option<WarmAgy>, job: &WorkerJob) {
         *warm = WarmAgy::spawn();
     }
 
-    let mut raw_resp = warm.as_mut().and_then(|w| w.ask(&prompt));
-    if raw_resp.is_none() {
-        // Retry once with a fresh warm child
+    let mut resp = warm.as_mut().and_then(|w| w.ask(&prompt));
+    if resp.is_none() {
         append_log("warm worker respawning after error/EOF");
         *warm = WarmAgy::spawn();
-        raw_resp = warm.as_mut().and_then(|w| w.ask(&prompt));
+        resp = warm.as_mut().and_then(|w| w.ask(&prompt));
     }
 
-    // Discard stale suggestion if user already sent a newer message
     if let Some(after) = extract_recent_dialogue(&job.transcript_path) {
         if after.user_turn_count > snap.user_turn_count {
             append_log(&format!(
@@ -218,32 +219,34 @@ fn process_job(warm: &mut Option<WarmAgy>, job: &WorkerJob) {
         }
     }
 
-    let Some(stdout) = raw_resp else {
+    let Some((structured, raw)) = resp else {
         append_log(&format!("warm worker failed for {:?}", window_title));
         return;
     };
 
-    if let Some(suggestion) = clean_suggestion(&stdout) {
-        let entry = SuggestionEntry {
-            text: suggestion.clone(),
-            conversation_id: job.conversation_id.clone(),
-            window_title: window_title.clone(),
-            updated_at: now_secs(),
-        };
+    let suggestions = parse_suggestions(structured.as_ref(), &raw);
+    if let Some(entry) = SuggestionEntry::from_suggestions(
+        suggestions.clone(),
+        job.conversation_id.clone(),
+        window_title.clone(),
+        now_secs(),
+    ) {
         if let Err(e) = save_suggestion(entry) {
             append_log(&format!("save_suggestion error: {}", e));
         } else {
             append_log(&format!(
-                "saved suggestion [warm] ({:?}): {:?}",
-                window_title, suggestion
+                "saved {} suggestion(s) [warm] ({:?}): {:?}",
+                suggestions.len(),
+                window_title,
+                suggestions
             ));
         }
     } else {
         let _ = clear_suggestion(&job.conversation_id, window_title.as_deref());
         append_log(&format!(
-            "cleared/no suggestion [warm] for {:?} (raw: {:?})",
+            "cleared/no suggestions [warm] for {:?} (raw: {:?})",
             window_title,
-            stdout.trim()
+            raw.trim()
         ));
     }
 }
@@ -260,7 +263,6 @@ pub fn start_worker_thread() {
             return;
         };
 
-        // Pre-warm `agy` right away so the first prompt is already fast
         let mut warm = WarmAgy::spawn();
 
         for stream in listener.incoming() {
