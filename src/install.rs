@@ -2,6 +2,7 @@ use crate::ax;
 use crate::state::cache_dir;
 use serde_json::{json, Value};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -19,6 +20,34 @@ fn app_bundle_path() -> PathBuf {
 
 fn local_bin_path() -> PathBuf {
     home_dir().join(".local").join("bin").join("agy-ghost-prompt")
+}
+
+/// Atomically installs `src` to `dst` with mode `0755`.
+/// Homebrew installs binaries with mode `0555` (read-only); plain `fs::copy` preserves `0555`
+/// on `dst`, causing subsequent `install` / `brew upgrade` runs to fail with `EACCES`.
+/// Writing to a sibling temp file, setting `0755`, and renaming avoids both `EACCES` and
+/// modifying a mapped Mach-O executable in place.
+fn copy_executable_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    if src == dst {
+        return Ok(());
+    }
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("destination has no parent: {}", dst.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
+    let name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("agy-ghost-prompt");
+    let tmp = parent.join(format!(".{}.{}.tmp", name, std::process::id()));
+    fs::copy(src, &tmp).map_err(|e| format!("copy to {}: {}", tmp.display(), e))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod 0755 {}: {}", tmp.display(), e))?;
+    fs::rename(&tmp, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} -> {}: {}", tmp.display(), dst.display(), e)
+    })?;
+    Ok(())
 }
 
 /// If `exe` resides in a Homebrew Cellar (`<prefix>/Cellar/agy-ghost-prompt/<ver>/bin/agy-ghost-prompt`)
@@ -224,13 +253,7 @@ pub fn run_install() -> Result<(), String> {
         println!("Using Homebrew CLI binary: {}", brew_bin.display());
         brew_bin
     } else {
-        if let Some(parent) = local_bin.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir ~/.local/bin: {}", e))?;
-        }
-        if exe != local_bin {
-            fs::copy(&exe, &local_bin)
-                .map_err(|e| format!("copy binary to {:?}: {}", local_bin, e))?;
-        }
+        copy_executable_atomic(&exe, &local_bin)?;
         println!("Installed CLI binary: {}", local_bin.display());
         local_bin
     };
@@ -245,9 +268,7 @@ pub fn run_install() -> Result<(), String> {
     let bundle_id = existing_bundle_id(&plist_path).unwrap_or_else(|| DEFAULT_BUNDLE_ID.to_string());
 
     fs::create_dir_all(&macos_dir).map_err(|e| format!("mkdir app bundle: {}", e))?;
-    if exe != app_bin {
-        fs::copy(&exe, &app_bin).map_err(|e| format!("copy app binary: {}", e))?;
-    }
+    copy_executable_atomic(&exe, &app_bin)?;
 
     let info_plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -480,5 +501,27 @@ mod tests {
             homebrew_symlink_for_exe(Path::new("/tmp/agy-ghost-prompt")),
             None
         );
+    }
+
+    #[test]
+    fn copy_executable_atomic_overwrites_readonly_homebrew_mode_0555() {
+        let dir = std::env::temp_dir().join(format!(
+            "agy-ghost-install-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src-bin");
+        let dst = dir.join("dst-bin");
+        fs::write(&src, b"new-binary-v2").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::write(&dst, b"old-binary-v1").unwrap();
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o555)).unwrap();
+
+        copy_executable_atomic(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"new-binary-v2");
+        assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o755);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

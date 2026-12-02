@@ -631,8 +631,10 @@ fn detect_agent_running(composer_el: AXUIElementRef) -> bool {
 }
 
 fn is_text_blank(s: &str) -> bool {
-    s.chars()
-        .all(|c| c.is_whitespace() || c == '\u{200B}' || c == '\u{FEFF}')
+    s.chars().all(|c| {
+        c.is_whitespace()
+            || matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}')
+    })
 }
 
 pub fn live_composer_text(composer_el: AXUIElementRef) -> String {
@@ -801,4 +803,17 @@ pub fn insert_and_submit(composer: &ComposerInfo, text: &str) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn treats_whitespace_and_zero_width_chars_as_blank() {
+        assert!(is_text_blank(""));
+        assert!(is_text_blank("  \n\t\u{00A0}\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}"));
+        assert!(!is_text_blank("a"));
+        assert!(!is_text_blank("\u{200B}x"));
+    }
 }

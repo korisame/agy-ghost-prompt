@@ -57,14 +57,27 @@ const KEYCODE_RETURN: i64 = 36;
 const KEYCODE_KP_ENTER: i64 = 76;
 const KEYCODE_BACKSPACE: i64 = 51;
 const KEYCODE_FORWARD_DELETE: i64 = 117;
+const KEYCODE_LEFT: i64 = 123;
+const KEYCODE_RIGHT: i64 = 124;
 const KEYCODE_UP: i64 = 126;
 const KEYCODE_DOWN: i64 = 125;
-const KEYCODE_X: i64 = 7;
+const KEYCODE_HOME: i64 = 115;
+const KEYCODE_END: i64 = 119;
+const KEYCODE_PAGE_UP: i64 = 116;
+const KEYCODE_PAGE_DOWN: i64 = 121;
+const KEYCODE_D: i64 = 2;
+const KEYCODE_H: i64 = 4;
 const KEYCODE_Z: i64 = 6;
+const KEYCODE_X: i64 = 7;
 const KEYCODE_V: i64 = 9;
+const KEYCODE_W: i64 = 13;
+const KEYCODE_U: i64 = 32;
+const KEYCODE_K: i64 = 40;
 
 const NARROW_COMPOSER_WIDTH: f64 = 400.0;
 const FADE_IN_SECS: f64 = 0.12;
+const DELETE_RECHECK_WINDOW_MS: u64 = 800;
+const TAB_INSERT_SUPPRESS_MS: u64 = 350;
 
 const MODEL_PRESETS: &[&str] = &[
     "gemini-4-hydrogen-low",
@@ -440,6 +453,15 @@ impl OverlayUI {
         }
 
         if !self.visible {
+            // Synchronously reset animator target to 0.0 so rapid hide->show cycles can never
+            // stall with an invisible alpha=0 panel while CoreAnimation thinks target is already 1.0.
+            NSAnimationContext::beginGrouping();
+            NSAnimationContext::currentContext().setDuration(0.0);
+            unsafe {
+                let anim: *mut AnyObject = msg_send![&*self.panel, animator];
+                let _: () = msg_send![anim, setAlphaValue: 0.0_f64];
+            }
+            NSAnimationContext::endGrouping();
             self.panel.setAlphaValue(0.0);
             self.panel.orderFrontRegardless();
             NSAnimationContext::beginGrouping();
@@ -465,6 +487,13 @@ impl OverlayUI {
 
     fn hide(&mut self) {
         if self.visible {
+            NSAnimationContext::beginGrouping();
+            NSAnimationContext::currentContext().setDuration(0.0);
+            unsafe {
+                let anim: *mut AnyObject = msg_send![&*self.panel, animator];
+                let _: () = msg_send![anim, setAlphaValue: 0.0_f64];
+            }
+            NSAnimationContext::endGrouping();
             self.panel.setAlphaValue(0.0);
             self.panel.orderOut(None);
             self.visible = false;
@@ -773,6 +802,7 @@ struct ActiveSuggestion {
     suggestions: Vec<String>,
     selected_idx: usize,
     key: (u64, String),
+    is_test: bool,
 }
 
 struct DaemonState {
@@ -784,13 +814,66 @@ struct DaemonState {
     config_mtime: Option<SystemTime>,
     ax_observer: Option<OwnedAXObserver>,
     last_ax_rearm_at: Option<Instant>,
+    /// Bounded post-delete settle window so Electron/Lexical DOM updates are always caught
+    /// when text is deleted back to empty (zero polling outside this 800ms window).
+    delete_recheck_deadline: Option<Instant>,
+    /// Short cooldown while plain Tab Unicode chunks are being injected into the composer.
+    suppress_until: Option<Instant>,
     last_window_title: String,
     dismissed: HashSet<(u64, String)>,
     shown_batches: HashSet<(u64, String)>,
+    accepted_batches: HashSet<(u64, String)>,
     active: Option<ActiveSuggestion>,
     tap_port: CFMachPortRef,
     event_target: Retained<EventTarget>,
     pending_timer: Option<Retained<NSTimer>>,
+}
+
+/// Returns true if the keydown event can delete, cut, or undo text back to an empty composer.
+fn is_delete_or_undo_key(keycode: i64, flags: u64) -> bool {
+    if keycode == KEYCODE_BACKSPACE || keycode == KEYCODE_FORWARD_DELETE {
+        return true;
+    }
+    let cmd_only = (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0
+        && (flags & (K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_ALTERNATE)) == 0;
+    if cmd_only && matches!(keycode, KEYCODE_X | KEYCODE_Z | KEYCODE_V) {
+        return true;
+    }
+    let ctrl_only = (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0
+        && (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_ALTERNATE)) == 0;
+    ctrl_only
+        && matches!(
+            keycode,
+            KEYCODE_H | KEYCODE_D | KEYCODE_K | KEYCODE_U | KEYCODE_W
+        )
+}
+
+/// Returns true if pressing this key on an already-empty composer should NOT hide the ghost prompt
+/// (e.g. Backspace/Delete on empty, cursor navigation keys, or Return on empty).
+fn is_noop_on_empty_composer(keycode: i64, flags: u64, accept_key: AcceptKey) -> bool {
+    let has_cmd_or_ctrl =
+        (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL)) != 0;
+    if has_cmd_or_ctrl {
+        return false;
+    }
+    if matches!(
+        keycode,
+        KEYCODE_BACKSPACE
+            | KEYCODE_FORWARD_DELETE
+            | KEYCODE_LEFT
+            | KEYCODE_HOME
+            | KEYCODE_END
+            | KEYCODE_PAGE_UP
+            | KEYCODE_PAGE_DOWN
+            | KEYCODE_RETURN
+            | KEYCODE_KP_ENTER
+    ) {
+        return true;
+    }
+    if keycode == KEYCODE_RIGHT && !accept_key.matches_keycode(KEYCODE_RIGHT) {
+        return true;
+    }
+    false
 }
 
 thread_local! {
@@ -892,7 +975,7 @@ extern "C" fn event_tap_callback(
         != 0;
 
     let mut swallow = false;
-    let mut to_insert: Option<(i32, String, bool)> = None;
+    let mut to_insert: Option<(i32, String, bool, bool)> = None;
     let mut recheck_delay: Option<f64> = None;
     let mut stat_cycled = false;
     let mut stat_dismissed = false;
@@ -910,13 +993,14 @@ extern "C" fn event_tap_callback(
                     if let Some(entry) = pick_suggestion(&st.ghost_state, &st.last_window_title) {
                         st.dismissed.insert((entry.updated_at, entry.text.clone()));
                     }
-                } else if keycode == KEYCODE_BACKSPACE
-                    || keycode == KEYCODE_FORWARD_DELETE
-                    || (cmd_only && matches!(keycode, KEYCODE_X | KEYCODE_Z | KEYCODE_V))
-                {
-                    // Chromium/Lexical doesn't always fire AXValueChanged when deleted back to empty:
-                    // schedule one single 90ms recheck (zero polling when idle).
-                    recheck_delay = Some(0.09);
+                    st.delete_recheck_deadline = None;
+                } else if is_delete_or_undo_key(keycode, flags) {
+                    // Chromium/Lexical often updates its AX placeholder asynchronously after
+                    // Backspace/Delete/Cmd+X/Cmd+Z: arm an 800ms settle window (zero idle polling).
+                    st.suppress_until = None;
+                    st.delete_recheck_deadline =
+                        Some(Instant::now() + Duration::from_millis(DELETE_RECHECK_WINDOW_MS));
+                    recheck_delay = Some(0.06);
                 }
             }
             return;
@@ -954,36 +1038,53 @@ extern "C" fn event_tap_callback(
                 st.ui.show(mtm, rect, &text, accept_key, idx, len);
             }
             daemon_log(&format!("cycled [{}/{}]: {:?}", idx + 1, len, text));
-            stat_cycled = true;
+            stat_cycled = !active.is_test;
             swallow = true;
             return;
         }
+
+        let accept_key = st.user_config.parsed_accept_key();
 
         // Option+Tab -> Accept & Send immediately (when enabled)
         if st.user_config.accept_and_send && keycode == KEYCODE_TAB && option_only {
             let pid = active.pid;
             let text = active.suggestions[active.selected_idx].clone();
             let key = active.key.clone();
+            let record_stat = !active.is_test && st.accepted_batches.insert(key.clone());
             st.dismissed.insert(key);
+            st.delete_recheck_deadline = None;
             st.active = None;
             st.ui.hide();
             swallow = true;
-            to_insert = Some((pid, text, true));
-        } else if st.user_config.parsed_accept_key().matches_keycode(keycode) && !has_mods {
+            to_insert = Some((pid, text, true, record_stat));
+        } else if accept_key.matches_keycode(keycode) && !has_mods {
+            // Plain Tab (insert-only): do NOT permanently dismiss, so deleting the inserted text
+            // back to empty brings the ghost prompt right back (matching Codex behavior).
             let pid = active.pid;
             let text = active.suggestions[active.selected_idx].clone();
             let key = active.key.clone();
-            st.dismissed.insert(key);
+            let record_stat = !active.is_test && st.accepted_batches.insert(key);
+            st.suppress_until =
+                Some(Instant::now() + Duration::from_millis(TAB_INSERT_SUPPRESS_MS));
+            st.delete_recheck_deadline = None;
             st.active = None;
             st.ui.hide();
             swallow = true;
-            to_insert = Some((pid, text, false));
+            to_insert = Some((pid, text, false, record_stat));
         } else if keycode == KEYCODE_ESCAPE && !has_mods {
             let key = active.key.clone();
+            let is_test = active.is_test;
             st.dismissed.insert(key);
+            st.delete_recheck_deadline = None;
             st.active = None;
             st.ui.hide();
-            stat_dismissed = true;
+            stat_dismissed = !is_test;
+        } else if cmd_only && keycode == KEYCODE_V {
+            // Pasting into empty composer: hide immediately
+            st.ui.hide();
+            st.active = None;
+        } else if is_noop_on_empty_composer(keycode, flags, accept_key) {
+            // Keep ghost prompt visible if user taps Backspace/Left/Return on an already-empty box
         } else if (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL)) == 0 {
             st.ui.hide();
             st.active = None;
@@ -1001,7 +1102,7 @@ extern "C" fn event_tap_callback(
         schedule_refresh(delay);
     }
 
-    if let Some((pid, text, and_send)) = to_insert {
+    if let Some((pid, text, and_send, first_accept)) = to_insert {
         if let Some(composer) = ax::inspect_composer(pid) {
             let ok = if and_send {
                 ax::insert_and_submit(&composer, &text)
@@ -1012,7 +1113,7 @@ extern "C" fn event_tap_callback(
                 "Accepted (inserted={}, sent={}): {:?}",
                 ok, and_send, text
             ));
-            if ok {
+            if ok && first_accept {
                 let recorded = text.clone();
                 std::thread::spawn(move || stats::record_accepted(&recorded, and_send));
             }
@@ -1068,12 +1169,35 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         if st.user_config.paused {
             st.ui.hide();
             st.active = None;
+            st.delete_recheck_deadline = None;
             return;
+        }
+
+        if let Some(until) = st.suppress_until {
+            let now = Instant::now();
+            if now < until {
+                st.ui.hide();
+                st.active = None;
+                let rem = (until - now).as_secs_f64().max(0.05);
+                let timer = unsafe {
+                    NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                        rem,
+                        &st.event_target,
+                        objc2::sel!(onRefreshTimer:),
+                        None,
+                        false,
+                    )
+                };
+                st.pending_timer = Some(timer);
+                return;
+            }
+            st.suppress_until = None;
         }
 
         let Some(pid) = ax::frontmost_antigravity_pid() else {
             st.ui.hide();
             st.active = None;
+            st.delete_recheck_deadline = None;
             st.last_window_title.clear();
             return;
         };
@@ -1122,8 +1246,28 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         {
             st.ui.hide();
             st.active = None;
+            if !composer.is_empty {
+                if let Some(deadline) = st.delete_recheck_deadline {
+                    if Instant::now() < deadline {
+                        let timer = unsafe {
+                            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                                0.12,
+                                &st.event_target,
+                                objc2::sel!(onRefreshTimer:),
+                                None,
+                                false,
+                            )
+                        };
+                        st.pending_timer = Some(timer);
+                    } else {
+                        st.delete_recheck_deadline = None;
+                    }
+                }
+            }
             return;
         }
+
+        st.delete_recheck_deadline = None;
 
         let Some(entry) = pick_suggestion(&st.ghost_state, &composer.window_title) else {
             st.ui.hide();
@@ -1178,6 +1322,7 @@ fn refresh_overlay(mtm: MainThreadMarker) {
             suggestions,
             selected_idx,
             key,
+            is_test: entry.conversation_id == "test",
         });
     });
 
@@ -1550,9 +1695,12 @@ pub fn run_daemon() {
             config_mtime: initial_cfg_mtime,
             ax_observer: initial_observer,
             last_ax_rearm_at: None,
+            delete_recheck_deadline: None,
+            suppress_until: None,
             last_window_title: String::new(),
             dismissed: HashSet::new(),
             shown_batches: HashSet::new(),
+            accepted_batches: HashSet::new(),
             active: None,
             tap_port: tap,
             event_target: target,
@@ -1656,5 +1804,35 @@ mod tests {
             &screens,
         );
         assert!((f3.x + f3.w - (1512.0 + 2560.0)).abs() < 0.1);
+    }
+
+    #[test]
+    fn recognizes_delete_cut_undo_and_noop_keys() {
+        // Delete / Backspace / Forward Delete (plain, Opt, Cmd)
+        assert!(is_delete_or_undo_key(KEYCODE_BACKSPACE, 0));
+        assert!(is_delete_or_undo_key(KEYCODE_BACKSPACE, K_CG_EVENT_FLAG_MASK_ALTERNATE));
+        assert!(is_delete_or_undo_key(KEYCODE_BACKSPACE, K_CG_EVENT_FLAG_MASK_COMMAND));
+        assert!(is_delete_or_undo_key(KEYCODE_FORWARD_DELETE, 0));
+
+        // Cmd+X / Cmd+Z / Cmd+Shift+Z / Ctrl+H / Ctrl+W / Ctrl+U
+        assert!(is_delete_or_undo_key(KEYCODE_X, K_CG_EVENT_FLAG_MASK_COMMAND));
+        assert!(is_delete_or_undo_key(KEYCODE_Z, K_CG_EVENT_FLAG_MASK_COMMAND));
+        assert!(is_delete_or_undo_key(
+            KEYCODE_Z,
+            K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_SHIFT
+        ));
+        assert!(is_delete_or_undo_key(KEYCODE_H, K_CG_EVENT_FLAG_MASK_CONTROL));
+        assert!(is_delete_or_undo_key(KEYCODE_W, K_CG_EVENT_FLAG_MASK_CONTROL));
+        assert!(is_delete_or_undo_key(KEYCODE_U, K_CG_EVENT_FLAG_MASK_CONTROL));
+
+        // Regular letter 'a' (keycode 0) is NOT a delete key
+        assert!(!is_delete_or_undo_key(0, 0));
+
+        // No-op keys on empty composer should keep overlay visible
+        assert!(is_noop_on_empty_composer(KEYCODE_BACKSPACE, 0, AcceptKey::Tab));
+        assert!(is_noop_on_empty_composer(KEYCODE_LEFT, 0, AcceptKey::Tab));
+        assert!(is_noop_on_empty_composer(KEYCODE_RIGHT, 0, AcceptKey::Tab));
+        assert!(!is_noop_on_empty_composer(KEYCODE_RIGHT, 0, AcceptKey::Right));
+        assert!(!is_noop_on_empty_composer(0, 0, AcceptKey::Tab));
     }
 }
