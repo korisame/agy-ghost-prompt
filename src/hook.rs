@@ -1,6 +1,10 @@
 use crate::ax;
 use crate::config::load_config;
-use crate::state::{cache_dir, clear_suggestion, now_secs, save_suggestion, SuggestionEntry};
+use crate::state::{
+    cache_dir, clear_suggestion, is_generic_window_title, known_title_for_conversation, load_state,
+    normalize_title, now_secs, save_suggestion, title_belongs_to_other_conversation, titles_match,
+    SuggestionEntry,
+};
 use crate::worker::{self, WorkerJob};
 use serde::Deserialize;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -8,6 +12,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 use std::ptr;
+use std::time::Duration;
 
 #[link(name = "sqlite3")]
 extern "C" {
@@ -40,8 +45,14 @@ extern "C" {
 }
 
 const SQLITE_OK: c_int = 0;
+const SQLITE_BUSY: c_int = 5;
+const SQLITE_LOCKED: c_int = 6;
+const SQLITE_READONLY: c_int = 8;
+const SQLITE_CANTOPEN: c_int = 14;
 const SQLITE_ROW: c_int = 100;
+const SQLITE_DONE: c_int = 101;
 const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
+const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 const SQLITE_TRANSIENT: isize = -1;
 
 pub const INTERNAL_ENV: &str = "AGY_GHOST_PROMPT_INTERNAL";
@@ -174,6 +185,12 @@ pub fn run_hook() {
                 transcript_path: input.transcript_path.clone(),
                 workspace_paths: input.workspace_paths.clone(),
                 cwd: input.cwd.clone(),
+                ls_address: std::env::var("ANTIGRAVITY_LS_ADDRESS")
+                    .ok()
+                    .filter(|s| !s.is_empty()),
+                csrf_token: std::env::var("ANTIGRAVITY_CSRF_TOKEN")
+                    .ok()
+                    .filter(|s| !s.is_empty()),
             };
             if !worker::try_enqueue(&job) {
                 if let Ok(exe) = std::env::current_exe() {
@@ -409,20 +426,49 @@ fn col_str(stmt: *mut c_void, col: c_int) -> String {
     }
 }
 
-fn query_sqlite_meta(db_path: &str, conversation_id: &str) -> Result<Option<ConversationMeta>, ()> {
+fn exec_pragma_query_only(db: *mut c_void) -> bool {
+    let sql = CString::new("PRAGMA query_only = ON;").unwrap();
+    let mut stmt: *mut c_void = ptr::null_mut();
+    let prep = unsafe { sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) };
+    if prep != SQLITE_OK || stmt.is_null() {
+        return false;
+    }
+    let rc = unsafe { sqlite3_step(stmt) };
+    unsafe { sqlite3_finalize(stmt) };
+    rc == SQLITE_DONE || rc == SQLITE_OK
+}
+
+fn open_sqlite(db_path: &str, readwrite_query_only: bool) -> Result<*mut c_void, c_int> {
     let Ok(c_path) = CString::new(db_path) else {
-        return Ok(None);
+        return Err(SQLITE_CANTOPEN);
+    };
+    let flags = if readwrite_query_only {
+        SQLITE_OPEN_READWRITE
+    } else {
+        SQLITE_OPEN_READONLY
     };
     let mut db: *mut c_void = ptr::null_mut();
-    let rc = unsafe { sqlite3_open_v2(c_path.as_ptr(), &mut db, SQLITE_OPEN_READONLY, ptr::null()) };
+    let rc = unsafe { sqlite3_open_v2(c_path.as_ptr(), &mut db, flags, ptr::null()) };
     if rc != SQLITE_OK || db.is_null() {
         if !db.is_null() {
             unsafe { sqlite3_close(db) };
         }
-        return Ok(None);
+        return Err(rc);
     }
+    unsafe { sqlite3_busy_timeout(db, 1500) };
+    if readwrite_query_only && !exec_pragma_query_only(db) {
+        unsafe { sqlite3_close(db) };
+        return Err(SQLITE_READONLY);
+    }
+    Ok(db)
+}
 
-    unsafe { sqlite3_busy_timeout(db, 1000) };
+fn query_sqlite_meta_once(
+    db_path: &str,
+    conversation_id: &str,
+    readwrite_query_only: bool,
+) -> Result<Option<ConversationMeta>, Result<(), c_int>> {
+    let db = open_sqlite(db_path, readwrite_query_only).map_err(Err)?;
 
     let sql = CString::new(
         "SELECT nesting_depth, parent_conversation_id, title, project_id, workspace_uris FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
@@ -432,7 +478,7 @@ fn query_sqlite_meta(db_path: &str, conversation_id: &str) -> Result<Option<Conv
     let prep = unsafe { sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) };
     if prep != SQLITE_OK || stmt.is_null() {
         unsafe { sqlite3_close(db) };
-        return Ok(None);
+        return Err(Err(prep));
     }
 
     let Ok(c_id) = CString::new(conversation_id) else {
@@ -445,14 +491,15 @@ fn query_sqlite_meta(db_path: &str, conversation_id: &str) -> Result<Option<Conv
 
     unsafe { sqlite3_bind_text(stmt, 1, c_id.as_ptr(), -1, SQLITE_TRANSIENT) };
 
-    let result = if unsafe { sqlite3_step(stmt) } == SQLITE_ROW {
+    let step_rc = unsafe { sqlite3_step(stmt) };
+    let result = if step_rc == SQLITE_ROW {
         let depth = unsafe { sqlite3_column_int(stmt, 0) };
         let parent = col_str(stmt, 1);
         let title = col_str(stmt, 2);
         let project_id = col_str(stmt, 3);
         let workspace_uris = col_str(stmt, 4);
         if depth > 0 || !parent.is_empty() {
-            Err(())
+            Err(Ok(()))
         } else {
             Ok(Some(ConversationMeta {
                 title: if title.is_empty() { None } else { Some(title) },
@@ -460,8 +507,10 @@ fn query_sqlite_meta(db_path: &str, conversation_id: &str) -> Result<Option<Conv
                 workspace_uris,
             }))
         }
-    } else {
+    } else if step_rc == SQLITE_DONE {
         Ok(None)
+    } else {
+        Err(Err(step_rc))
     };
 
     unsafe {
@@ -471,44 +520,254 @@ fn query_sqlite_meta(db_path: &str, conversation_id: &str) -> Result<Option<Conv
     result
 }
 
-pub fn resolve_conversation_meta(conversation_id: &str) -> Result<Option<ConversationMeta>, ()> {
-    if conversation_id.is_empty() {
-        return Ok(None);
-    }
+fn query_sqlite_meta(db_path: &str, conversation_id: &str) -> Result<Option<ConversationMeta>, ()> {
+    let mut readwrite_query_only = false;
+    let mut last_rc: Option<c_int> = None;
 
-    if let Ok(home) = std::env::var("HOME") {
-        let db_path = format!("{}/.gemini/antigravity/conversation_summaries.db", home);
-        if std::path::Path::new(&db_path).exists() {
-            match query_sqlite_meta(&db_path, conversation_id) {
-                Err(()) => return Err(()),
-                Ok(Some(meta)) => return Ok(Some(meta)),
-                Ok(None) => {}
+    for attempt in 0..3 {
+        match query_sqlite_meta_once(db_path, conversation_id, readwrite_query_only) {
+            Ok(meta) => return Ok(meta),
+            Err(Ok(())) => return Err(()), // subagent
+            Err(Err(rc)) => {
+                last_rc = Some(rc);
+                if (rc == SQLITE_READONLY || rc == SQLITE_CANTOPEN) && !readwrite_query_only {
+                    // WAL-mode DBs may briefly require opening RW (with PRAGMA query_only=ON)
+                    // to recreate/map -shm if the writer just closed or checkpointed.
+                    readwrite_query_only = true;
+                    continue;
+                }
+                if rc == SQLITE_BUSY || rc == SQLITE_LOCKED {
+                    std::thread::sleep(Duration::from_millis(120 * (attempt as u64 + 1)));
+                    continue;
+                }
+                break;
             }
         }
     }
 
-    Ok(resolve_conversation_title_rpc(conversation_id)?.map(|t| ConversationMeta {
-        title: Some(t),
-        project_id: String::new(),
-        workspace_uris: String::new(),
-    }))
+    if let Some(rc) = last_rc {
+        append_log(&format!(
+            "sqlite meta query failed (rc={}) for {}",
+            rc, conversation_id
+        ));
+    }
+    Ok(None)
+}
+
+fn conversation_summaries_db_path() -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let db_path = format!("{}/.gemini/antigravity/conversation_summaries.db", home);
+    if std::path::Path::new(&db_path).exists() {
+        Some(db_path)
+    } else {
+        None
+    }
+}
+
+fn sqlite_title_belongs_to_other_conversation_once(
+    db_path: &str,
+    window_title: &str,
+    conversation_id: &str,
+    readwrite_query_only: bool,
+) -> Result<bool, c_int> {
+    let db = open_sqlite(db_path, readwrite_query_only)?;
+    let sql = CString::new(
+        "SELECT conversation_id, title FROM conversation_summaries WHERE title != '' ORDER BY last_modified_time DESC LIMIT 120",
+    )
+    .unwrap();
+    let mut stmt: *mut c_void = ptr::null_mut();
+    let prep = unsafe { sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) };
+    if prep != SQLITE_OK || stmt.is_null() {
+        unsafe { sqlite3_close(db) };
+        return Err(prep);
+    }
+
+    let key = normalize_title(window_title);
+    let mut matched_self = false;
+    let mut matched_other = false;
+    let mut rc;
+    loop {
+        rc = unsafe { sqlite3_step(stmt) };
+        if rc == SQLITE_ROW {
+            let row_id = col_str(stmt, 0);
+            let row_title = col_str(stmt, 1);
+            if titles_match(&normalize_title(&row_title), &key) {
+                if row_id == conversation_id {
+                    matched_self = true;
+                    break;
+                } else {
+                    matched_other = true;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+
+    unsafe {
+        sqlite3_finalize(stmt);
+        sqlite3_close(db);
+    }
+
+    if rc == SQLITE_ROW || rc == SQLITE_DONE {
+        Ok(!matched_self && matched_other)
+    } else {
+        Err(rc)
+    }
+}
+
+pub fn sqlite_title_belongs_to_other_conversation(
+    db_path: &str,
+    window_title: &str,
+    conversation_id: &str,
+) -> bool {
+    if conversation_id.is_empty() || is_generic_window_title(window_title) {
+        return false;
+    }
+    let mut rw = false;
+    for attempt in 0..3 {
+        match sqlite_title_belongs_to_other_conversation_once(db_path, window_title, conversation_id, rw)
+        {
+            Ok(val) => return val,
+            Err(rc) if (rc == SQLITE_READONLY || rc == SQLITE_CANTOPEN) && !rw => {
+                rw = true;
+            }
+            Err(rc) if rc == SQLITE_BUSY || rc == SQLITE_LOCKED => {
+                std::thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
+            }
+            Err(_) => break,
+        }
+    }
+    false
+}
+
+pub fn resolve_conversation_meta_with_rpc(
+    conversation_id: &str,
+    ls_address: Option<&str>,
+    csrf_token: Option<&str>,
+) -> Result<Option<ConversationMeta>, ()> {
+    if conversation_id.is_empty() {
+        return Ok(None);
+    }
+
+    if let Some(db_path) = conversation_summaries_db_path() {
+        match query_sqlite_meta(&db_path, conversation_id) {
+            Err(()) => return Err(()),
+            Ok(Some(meta)) if meta.title.is_some() => return Ok(Some(meta)),
+            Ok(Some(mut meta)) => {
+                // Row exists in SQLite but title is still empty (e.g. brand-new chat); try RPC
+                if let Some(t) =
+                    resolve_conversation_title_rpc(conversation_id, ls_address, csrf_token)?
+                {
+                    meta.title = Some(t);
+                }
+                return Ok(Some(meta));
+            }
+            Ok(None) => {}
+        }
+    }
+
+    Ok(
+        resolve_conversation_title_rpc(conversation_id, ls_address, csrf_token)?.map(|t| {
+            ConversationMeta {
+                title: Some(t),
+                project_id: String::new(),
+                workspace_uris: String::new(),
+            }
+        }),
+    )
+}
+
+#[allow(dead_code)]
+pub fn resolve_conversation_meta(conversation_id: &str) -> Result<Option<ConversationMeta>, ()> {
+    resolve_conversation_meta_with_rpc(conversation_id, None, None)
 }
 
 /// Fetches the exact conversation title via Antigravity's local SQLite index (native libsqlite3 FFI,
 /// immune to ~/.sqliterc and PATH) with fallback to the local Language Server RPC.
 /// Returns `Err(())` if this is a child/subagent conversation that should be skipped.
 pub fn resolve_conversation_title(conversation_id: &str) -> Result<Option<String>, ()> {
-    Ok(resolve_conversation_meta(conversation_id)?.and_then(|m| m.title))
+    Ok(resolve_conversation_meta_with_rpc(conversation_id, None, None)?.and_then(|m| m.title))
 }
 
-fn resolve_conversation_title_rpc(conversation_id: &str) -> Result<Option<String>, ()> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TitleResolution {
+    Matched(String),
+    UntitledActive,
+    Subagent,
+    UnsafeToSave,
+}
 
-    let (Ok(addr), Ok(csrf)) = (
-        std::env::var("ANTIGRAVITY_LS_ADDRESS"),
-        std::env::var("ANTIGRAVITY_CSRF_TOKEN"),
-    ) else {
-        return Ok(None);
+/// Resolves a conversation's window title safely after generation finishes, ensuring a background
+/// chat can NEVER overwrite an unrelated active window's suggestions if SQLite was busy or lagging.
+pub fn finalize_window_title(
+    conversation_id: &str,
+    pre_title: Option<String>,
+    ls_address: Option<&str>,
+    csrf_token: Option<&str>,
+) -> TitleResolution {
+    if let Some(t) = pre_title {
+        if !is_generic_window_title(&t) {
+            return TitleResolution::Matched(t);
+        }
+    }
+
+    // Re-query SQLite + RPC after `agy` generation (gives Antigravity 2–4s to flush new titles/WAL)
+    match resolve_conversation_meta_with_rpc(conversation_id, ls_address, csrf_token) {
+        Err(()) => return TitleResolution::Subagent,
+        Ok(Some(meta)) => {
+            if let Some(t) = meta.title {
+                if !is_generic_window_title(&t) {
+                    return TitleResolution::Matched(t);
+                }
+            }
+        }
+        Ok(None) => {}
+    }
+
+    let state = load_state();
+    if let Some(known) = known_title_for_conversation(&state, conversation_id) {
+        if !is_generic_window_title(&known) {
+            return TitleResolution::Matched(known);
+        }
+    }
+
+    let Some(active_title) = ax::get_active_window_title() else {
+        return TitleResolution::UnsafeToSave;
     };
+    if is_generic_window_title(&active_title) {
+        return TitleResolution::UntitledActive;
+    }
+
+    let owned_by_other = title_belongs_to_other_conversation(&state, &active_title, conversation_id)
+        || conversation_summaries_db_path()
+            .map(|db| sqlite_title_belongs_to_other_conversation(&db, &active_title, conversation_id))
+            .unwrap_or(false);
+
+    if owned_by_other {
+        append_log(&format!(
+            "refused foreign active window title {:?} for conversation {}",
+            active_title, conversation_id
+        ));
+        return TitleResolution::UnsafeToSave;
+    }
+
+    TitleResolution::Matched(active_title)
+}
+
+fn resolve_conversation_title_rpc(
+    conversation_id: &str,
+    ls_address: Option<&str>,
+    csrf_token: Option<&str>,
+) -> Result<Option<String>, ()> {
+    let addr = ls_address
+        .map(String::from)
+        .or_else(|| std::env::var("ANTIGRAVITY_LS_ADDRESS").ok())
+        .unwrap_or_default();
+    let csrf = csrf_token
+        .map(String::from)
+        .or_else(|| std::env::var("ANTIGRAVITY_CSRF_TOKEN").ok())
+        .unwrap_or_default();
     if addr.is_empty() || csrf.is_empty() {
         return Ok(None);
     }
@@ -589,7 +848,7 @@ struct PrintJsonOutput {
 
 pub fn run_generate(conversation_id: &str, transcript_path: &str) {
     let cfg = load_config();
-    let meta = match resolve_conversation_meta(conversation_id) {
+    let meta = match resolve_conversation_meta_with_rpc(conversation_id, None, None) {
         Err(()) => {
             append_log(&format!("skip subagent conversation {}", conversation_id));
             return;
@@ -597,21 +856,18 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
         Ok(m) => m,
     };
 
-    let window_title = meta
-        .as_ref()
-        .and_then(|m| m.title.clone())
-        .or_else(ax::get_active_window_title);
+    let pre_title = meta.as_ref().and_then(|m| m.title.clone());
 
     if let Some(ref m) = meta {
         let mut cands = vec![m.project_id.as_str(), m.workspace_uris.as_str()];
-        if let Some(ref t) = window_title {
+        if let Some(ref t) = pre_title {
             cands.push(t.as_str());
         }
         if cfg.is_project_disabled(&cands) {
-            let _ = clear_suggestion(conversation_id, window_title.as_deref());
+            let _ = clear_suggestion(conversation_id, pre_title.as_deref());
             append_log(&format!(
                 "skip disabled project ({:?}, project={})",
-                window_title, m.project_id
+                pre_title, m.project_id
             ));
             return;
         }
@@ -622,7 +878,7 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
         return;
     };
 
-    let model = cfg.model;
+    let model = cfg.model.clone();
     let prompt = build_prompt(&snap, false);
 
     let agy_bin = resolve_agy_bin();
@@ -647,8 +903,35 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
         if after.user_turn_count > snap.user_turn_count {
             append_log(&format!(
                 "discard stale suggestion for {:?} (user already sent turn {})",
-                window_title, after.user_turn_count
+                pre_title, after.user_turn_count
             ));
+            return;
+        }
+    }
+
+    let window_title = match finalize_window_title(conversation_id, pre_title, None, None) {
+        TitleResolution::Matched(t) => Some(t),
+        TitleResolution::UntitledActive => None,
+        TitleResolution::Subagent => {
+            append_log(&format!(
+                "skip subagent conversation {} (post-gen)",
+                conversation_id
+            ));
+            return;
+        }
+        TitleResolution::UnsafeToSave => {
+            append_log(&format!(
+                "skip saving suggestion for {}: could not safely resolve title",
+                conversation_id
+            ));
+            return;
+        }
+    };
+
+    if let Some(ref t) = window_title {
+        if cfg.is_project_disabled(&[t.as_str()]) {
+            let _ = clear_suggestion(conversation_id, Some(t.as_str()));
+            append_log(&format!("skip disabled project ({:?})", window_title));
             return;
         }
     }
@@ -747,5 +1030,72 @@ mod tests {
             clean_suggestion("- Check the daemon logs"),
             Some("Check the daemon logs".to_string())
         );
+    }
+
+    #[test]
+    fn sqlite_wal_meta_and_foreign_title_guard() {
+        const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
+        let path = std::env::temp_dir().join(format!(
+            "agy-ghost-prompt-test-{}-{}.db",
+            std::process::id(),
+            now_secs()
+        ));
+        let path_str = path.to_string_lossy().into_owned();
+        let c_path = CString::new(path_str.as_str()).unwrap();
+        let mut db: *mut c_void = ptr::null_mut();
+        let rc = unsafe {
+            sqlite3_open_v2(
+                c_path.as_ptr(),
+                &mut db,
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                ptr::null(),
+            )
+        };
+        assert_eq!(rc, SQLITE_OK);
+
+        let statements = [
+            "PRAGMA journal_mode = WAL;",
+            "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0, parent_conversation_id text NOT NULL DEFAULT '', project_id text NOT NULL DEFAULT '', workspace_uris text NOT NULL DEFAULT '', last_modified_time text NOT NULL DEFAULT '');",
+            "INSERT INTO conversation_summaries VALUES ('conv-a', 'Building AI Follow-Up Prompts', 0, '', '', '', '2026-12-02 11:00:00');",
+            "INSERT INTO conversation_summaries VALUES ('conv-b', 'Analisi B2B Graziella Pontevecchio', 0, '', '', '', '2026-12-02 10:00:00');",
+            "INSERT INTO conversation_summaries VALUES ('sub-1', '', 1, 'conv-a', '', '', '2026-12-02 11:01:00');",
+        ];
+        for sql in statements {
+            let c_sql = CString::new(sql).unwrap();
+            let mut stmt: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                unsafe { sqlite3_prepare_v2(db, c_sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) },
+                SQLITE_OK
+            );
+            let step = unsafe { sqlite3_step(stmt) };
+            assert!(step == SQLITE_DONE || step == SQLITE_ROW);
+            unsafe { sqlite3_finalize(stmt) };
+        }
+        unsafe { sqlite3_close(db) };
+
+        let meta_a = query_sqlite_meta(&path_str, "conv-a").unwrap().unwrap();
+        assert_eq!(meta_a.title.as_deref(), Some("Building AI Follow-Up Prompts"));
+        assert!(query_sqlite_meta(&path_str, "sub-1").is_err());
+        assert!(query_sqlite_meta(&path_str, "missing").unwrap().is_none());
+
+        assert!(sqlite_title_belongs_to_other_conversation(
+            &path_str,
+            "Analisi B2B Graziella Pon...",
+            "conv-a"
+        ));
+        assert!(!sqlite_title_belongs_to_other_conversation(
+            &path_str,
+            "Analisi B2B Graziella Pon...",
+            "conv-b"
+        ));
+        assert!(!sqlite_title_belongs_to_other_conversation(
+            &path_str,
+            "New Conversation",
+            "conv-a"
+        ));
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{}-wal", path_str));
+        let _ = fs::remove_file(format!("{}-shm", path_str));
     }
 }

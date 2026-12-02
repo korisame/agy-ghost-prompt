@@ -72,10 +72,10 @@ Antigravity turn ends
 ## Quick Install
 
 ### Option A: One-command install (Prebuilt macOS Universal Binary — no Rust needed)
-Downloads the signed-ready universal binary (`arm64` + `x86_64`) from [Release `v0.2.0`](https://github.com/korisame/agy-ghost-prompt/releases/tag/v0.2.0) and runs `install`:
+Downloads the signed-ready universal binary (`arm64` + `x86_64`) from [Release `v0.2.1`](https://github.com/korisame/agy-ghost-prompt/releases/tag/v0.2.1) and runs `install`:
 
 ```bash
-curl -fsSL https://github.com/korisame/agy-ghost-prompt/releases/download/v0.2.0/agy-ghost-prompt-v0.2.0-macos-universal.tar.gz \
+curl -fsSL https://github.com/korisame/agy-ghost-prompt/releases/download/v0.2.1/agy-ghost-prompt-v0.2.1-macos-universal.tar.gz \
   | tar -xz -C /tmp agy-ghost-prompt && /tmp/agy-ghost-prompt install && rm -f /tmp/agy-ghost-prompt
 ```
 
@@ -122,7 +122,7 @@ Zero config is required. To customize, create `~/.config/agy-ghost-prompt/config
   "model": "gemini-4-hydrogen-low",
   "theme": "auto",
   "max_chars": 110,
-  "max_age_secs": 1800,
+  "max_age_secs": 604800,
   "accept_key": "tab",
   "disabled_projects": ["private-repo", "~/work/sensitive"]
 }
@@ -133,7 +133,7 @@ Zero config is required. To customize, create `~/.config/agy-ghost-prompt/config
 | `model` | `"gemini-4-hydrogen-low"` | Any model from `agy models` (e.g. `gpt-oss-120b-medium`, `gemini-4-carbon-low`). Also overridable via `AGY_GHOST_MODEL`. |
 | `theme` | `"auto"` | `"auto"` (follows macOS appearance), `"dark"`, or `"light"`. |
 | `max_chars` | `110` | Maximum suggestion length before truncation. |
-| `max_age_secs` | `1800` | Seconds before unused cached suggestions expire. |
+| `max_age_secs` | `604800` | Seconds before unused cached suggestions expire (default: 7 days; cleared immediately when you reply, accept, or dismiss). |
 | `accept_key` | `"tab"` | Key used to accept the ghost prompt: `"tab"`, `"right"` (Right Arrow), or `"both"`. |
 | `disabled_projects` | `[]` | List of project IDs, folder names, or workspace paths (supports `~/`) where ghost suggestions are completely skipped. |
 | `agy_bin` | `null` | Optional explicit path to `agy` (also overridable via `AGY_BIN`). |

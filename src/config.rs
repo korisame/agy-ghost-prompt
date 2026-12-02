@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 pub const DEFAULT_MODEL: &str = "gemini-4-hydrogen-low";
 pub const DEFAULT_MAX_CHARS: usize = 110;
-pub const DEFAULT_MAX_AGE_SECS: u64 = 1800;
+/// 7 days: suggestions are already cleared on reply (PreInvocation), Enter, Tab, or Esc,
+/// so keeping unused suggestions across breaks and overnight avoids silent disappearance.
+pub const DEFAULT_MAX_AGE_SECS: u64 = 604_800;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcceptKey {
@@ -161,7 +163,7 @@ mod tests {
         assert_eq!(cfg.model, "gemini-4-hydrogen-low");
         assert_eq!(cfg.theme, "auto");
         assert_eq!(cfg.max_chars, 110);
-        assert_eq!(cfg.max_age_secs, 1800);
+        assert_eq!(cfg.max_age_secs, 604_800);
         assert_eq!(cfg.parsed_accept_key(), AcceptKey::Tab);
         assert!(cfg.disabled_projects.is_empty());
     }

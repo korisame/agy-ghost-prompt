@@ -1,11 +1,12 @@
-use crate::config::load_config;
+use crate::config::{load_config, DEFAULT_MAX_AGE_SECS};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const MAX_AGE_SECS: u64 = 1800; // default 30 minutes
+pub const MAX_AGE_SECS: u64 = DEFAULT_MAX_AGE_SECS; // default 7 days
+const MAX_BY_TITLE_ENTRIES: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SuggestionEntry {
@@ -121,6 +122,46 @@ fn write_state_atomic(state: &GhostState) -> std::io::Result<()> {
     Ok(())
 }
 
+pub fn is_generic_window_title(title: &str) -> bool {
+    let key = normalize_title(title);
+    key.is_empty() || key == "antigravity" || key == "new conversation"
+}
+
+pub fn known_title_for_conversation(state: &GhostState, conversation_id: &str) -> Option<String> {
+    if conversation_id.is_empty() {
+        return None;
+    }
+    state
+        .by_title
+        .values()
+        .filter(|e| e.conversation_id == conversation_id)
+        .max_by_key(|e| e.updated_at)
+        .and_then(|e| e.window_title.clone())
+        .or_else(|| {
+            state
+                .latest
+                .as_ref()
+                .filter(|e| e.conversation_id == conversation_id)
+                .and_then(|e| e.window_title.clone())
+        })
+}
+
+pub fn title_belongs_to_other_conversation(
+    state: &GhostState,
+    window_title: &str,
+    conversation_id: &str,
+) -> bool {
+    if conversation_id.is_empty() || is_generic_window_title(window_title) {
+        return false;
+    }
+    let key = normalize_title(window_title);
+    state.by_title.iter().any(|(k, v)| {
+        titles_match(k, &key)
+            && !v.conversation_id.is_empty()
+            && v.conversation_id != conversation_id
+    })
+}
+
 pub fn save_suggestion(entry: SuggestionEntry) -> std::io::Result<()> {
     let mut state = load_state();
     let now = now_secs();
@@ -138,6 +179,20 @@ pub fn save_suggestion(entry: SuggestionEntry) -> std::io::Result<()> {
             state.by_title.insert(key, entry.clone());
         }
     }
+
+    if state.by_title.len() > MAX_BY_TITLE_ENTRIES {
+        let mut by_age: Vec<(String, u64)> = state
+            .by_title
+            .iter()
+            .map(|(k, v)| (k.clone(), v.updated_at))
+            .collect();
+        by_age.sort_by_key(|(_, ts)| *ts);
+        let to_drop = state.by_title.len().saturating_sub(MAX_BY_TITLE_ENTRIES);
+        for (k, _) in by_age.into_iter().take(to_drop) {
+            state.by_title.remove(&k);
+        }
+    }
+
     state.latest = Some(entry);
     write_state_atomic(&state)
 }
@@ -209,10 +264,7 @@ pub fn pick_suggestion_at_with_age<'a>(
     if let Some(ref latest) = state.latest {
         if latest.has_suggestions()
             && now.saturating_sub(latest.updated_at) <= 60
-            && (latest.window_title.is_none()
-                || key.is_empty()
-                || key == "antigravity"
-                || key == "new conversation")
+            && is_generic_window_title(window_title)
         {
             return Some(latest);
         }
@@ -288,5 +340,79 @@ mod tests {
         let legacy = r#"{"text":"Run tests","conversation_id":"1","window_title":"Test","updated_at":100}"#;
         let entry: SuggestionEntry = serde_json::from_str(legacy).unwrap();
         assert_eq!(entry.ranked_list(), vec!["Run tests"]);
+    }
+
+    #[test]
+    fn keeps_suggestions_across_overnight_breaks() {
+        let mut st = GhostState::default();
+        st.by_title.insert(
+            "building ai follow-up prompts".into(),
+            SuggestionEntry::from_suggestions(
+                vec!["Update my X banner too".into()],
+                "conv-a".into(),
+                Some("Building AI Follow-Up Prompts".into()),
+                1_000_000,
+            )
+            .unwrap(),
+        );
+        // 19 hours later: still valid
+        let picked = pick_suggestion_at(&st, "Building AI Follow-Up Prompts", 1_000_000 + 19 * 3600);
+        assert_eq!(picked.map(|e| e.text.as_str()), Some("Update my X banner too"));
+
+        // 8 days later: expired
+        let expired =
+            pick_suggestion_at(&st, "Building AI Follow-Up Prompts", 1_000_000 + 8 * 86_400);
+        assert!(expired.is_none());
+    }
+
+    #[test]
+    fn known_title_and_foreign_title_detection() {
+        let mut st = GhostState::default();
+        st.by_title.insert(
+            "analisi b2b graziella pontevecchio".into(),
+            SuggestionEntry::from_suggestions(
+                vec!["Verifica il sito".into()],
+                "conv-b2b".into(),
+                Some("Analisi B2B Graziella Pontevecchio".into()),
+                2000,
+            )
+            .unwrap(),
+        );
+
+        assert_eq!(
+            known_title_for_conversation(&st, "conv-b2b").as_deref(),
+            Some("Analisi B2B Graziella Pontevecchio")
+        );
+        assert!(title_belongs_to_other_conversation(
+            &st,
+            "Analisi B2B Graziella Pon...",
+            "conv-followups"
+        ));
+        assert!(!title_belongs_to_other_conversation(
+            &st,
+            "Analisi B2B Graziella Pon...",
+            "conv-b2b"
+        ));
+        assert!(!title_belongs_to_other_conversation(
+            &st,
+            "New Conversation",
+            "conv-followups"
+        ));
+    }
+
+    #[test]
+    fn untitled_latest_does_not_leak_onto_titled_chat() {
+        let st = GhostState {
+            latest: SuggestionEntry::from_suggestions(
+                vec!["Fresh chat reply".into()],
+                "conv-new".into(),
+                None,
+                5000,
+            ),
+            ..Default::default()
+        };
+        assert!(pick_suggestion_at(&st, "New Conversation", 5010).is_some());
+        assert!(pick_suggestion_at(&st, "Antigravity", 5010).is_some());
+        assert!(pick_suggestion_at(&st, "Building AI Follow-Up Prompts", 5010).is_none());
     }
 }

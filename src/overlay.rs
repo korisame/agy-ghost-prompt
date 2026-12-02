@@ -11,7 +11,9 @@ use objc2_app_kit::{
     NSTextAlignment, NSTextField, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
     NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceDidActivateApplicationNotification,
     NSWorkspaceDidDeactivateApplicationNotification, NSWorkspaceDidHideApplicationNotification,
-    NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidUnhideApplicationNotification,
+    NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
+    NSWorkspaceDidUnhideApplicationNotification, NSWorkspaceDidWakeNotification,
+    NSWorkspaceScreensDidWakeNotification,
 };
 use objc2_foundation::{
     NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer,
@@ -23,7 +25,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::ptr;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 type CGEventTapProxy = *mut c_void;
 type CGEventRef = *mut c_void;
@@ -405,6 +407,7 @@ struct DaemonState {
     user_config: UserConfig,
     config_mtime: Option<SystemTime>,
     ax_observer: Option<OwnedAXObserver>,
+    last_ax_rearm_at: Option<Instant>,
     last_window_title: String,
     dismissed: HashSet<(u64, String)>,
     active: Option<ActiveSuggestion>,
@@ -651,6 +654,28 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         let Some(composer) = ax::inspect_composer(pid) else {
             st.ui.hide();
             st.active = None;
+            // Self-heal if Electron recreated its renderer after wake/reload and dropped AXManualAccessibility
+            let should_rearm = st
+                .last_ax_rearm_at
+                .map(|t| t.elapsed() >= Duration::from_secs(3))
+                .unwrap_or(true);
+            if should_rearm {
+                st.last_ax_rearm_at = Some(Instant::now());
+                ax::enable_manual_accessibility(pid);
+                if let Some(old) = st.pending_timer.take() {
+                    old.invalidate();
+                }
+                let timer = unsafe {
+                    NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                        0.35,
+                        &st.event_target,
+                        objc2::sel!(onRefreshTimer:),
+                        None,
+                        false,
+                    )
+                };
+                st.pending_timer = Some(timer);
+            }
             return;
         };
 
@@ -807,16 +832,38 @@ define_class!(
         fn on_workspace_event(&self, _notif: &NSNotification) {
             // Immediate pass + settle pass for Space transitions / window activation
             if ax::frontmost_antigravity_pid().is_none() {
+                let any_running = ax::any_antigravity_pid().is_some();
                 STATE.with(|cell| {
                     if let Some(ref mut st) = *cell.borrow_mut() {
                         st.ui.hide();
                         st.active = None;
                         st.last_window_title.clear();
+                        if !any_running {
+                            st.ax_observer = None;
+                        }
                     }
                 });
             } else {
                 schedule_refresh(0.06);
             }
+        }
+
+        #[unsafe(method(onWake:))]
+        fn on_wake(&self, _notif: &NSNotification) {
+            STATE.with(|cell| {
+                if let Some(ref mut st) = *cell.borrow_mut() {
+                    if !st.tap_port.is_null() {
+                        unsafe { CGEventTapEnable(st.tap_port, true) };
+                    }
+                    // Force fresh AXObserver + AXManualAccessibility after macOS sleep/wake
+                    st.ax_observer = None;
+                    st.last_ax_rearm_at = None;
+                    st.ui.hide();
+                    st.active = None;
+                }
+            });
+            daemon_log("wake detected; re-enabled event tap and reset AXObserver");
+            schedule_refresh(0.45);
         }
     }
 );
@@ -899,11 +946,23 @@ pub fn run_daemon() {
             NSWorkspaceDidHideApplicationNotification,
             NSWorkspaceDidUnhideApplicationNotification,
             NSWorkspaceDidLaunchApplicationNotification,
+            NSWorkspaceDidTerminateApplicationNotification,
         ] {
             nc.addObserver_selector_name_object(
                 &target,
                 objc2::sel!(onWorkspaceEvent:),
                 Some(name),
+                None,
+            );
+        }
+        for wake_name in [
+            NSWorkspaceDidWakeNotification,
+            NSWorkspaceScreensDidWakeNotification,
+        ] {
+            nc.addObserver_selector_name_object(
+                &target,
+                objc2::sel!(onWake:),
+                Some(wake_name),
                 None,
             );
         }
@@ -913,8 +972,13 @@ pub fn run_daemon() {
     let initial_mtime = fs::metadata(state_path()).ok().and_then(|m| m.modified().ok());
     let initial_cfg = load_config();
     let initial_cfg_mtime = fs::metadata(config_path()).ok().and_then(|m| m.modified().ok());
-    let initial_observer = ax::any_antigravity_pid()
-        .and_then(|pid| ax::attach_ax_observer(pid, ax_observer_callback));
+    let initial_observer = ax::any_antigravity_pid().and_then(|pid| {
+        let obs = ax::attach_ax_observer(pid, ax_observer_callback);
+        if obs.is_some() {
+            daemon_log(&format!("AXObserver attached to Antigravity pid={}", pid));
+        }
+        obs
+    });
 
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(DaemonState {
@@ -924,6 +988,7 @@ pub fn run_daemon() {
             user_config: initial_cfg,
             config_mtime: initial_cfg_mtime,
             ax_observer: initial_observer,
+            last_ax_rearm_at: None,
             last_window_title: String::new(),
             dismissed: HashSet::new(),
             active: None,
