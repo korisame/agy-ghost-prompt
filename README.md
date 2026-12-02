@@ -77,10 +77,10 @@ agy-ghost-prompt install
 ```
 
 ### Option B: One-command install (Prebuilt macOS Universal Binary — no Rust needed)
-Downloads the signed-ready universal binary (`arm64` + `x86_64`) from [Release `v0.3.0`](https://github.com/korisame/agy-ghost-prompt/releases/tag/v0.3.0) and runs `install`:
+Downloads the signed-ready universal binary (`arm64` + `x86_64`) from [Release `v0.3.1`](https://github.com/korisame/agy-ghost-prompt/releases/tag/v0.3.1) and runs `install`:
 
 ```bash
-curl -fsSL https://github.com/korisame/agy-ghost-prompt/releases/download/v0.3.0/agy-ghost-prompt-v0.3.0-macos-universal.tar.gz \
+curl -fsSL https://github.com/korisame/agy-ghost-prompt/releases/download/v0.3.1/agy-ghost-prompt-v0.3.1-macos-universal.tar.gz \
   | tar -xz -C /tmp agy-ghost-prompt && /tmp/agy-ghost-prompt install && rm -f /tmp/agy-ghost-prompt
 ```
 

@@ -21,6 +21,32 @@ fn local_bin_path() -> PathBuf {
     home_dir().join(".local").join("bin").join("agy-ghost-prompt")
 }
 
+/// If `exe` resides in a Homebrew Cellar (`<prefix>/Cellar/agy-ghost-prompt/<ver>/bin/agy-ghost-prompt`)
+/// or standard Homebrew bin directory (`/opt/homebrew/bin` or `/usr/local/bin`), returns the stable
+/// unversioned `<prefix>/bin/agy-ghost-prompt` symlink path so hooks never break across `brew upgrade`
+/// and `~/.local/bin/agy-ghost-prompt` never shadows Homebrew.
+pub fn homebrew_symlink_for_exe(exe: &Path) -> Option<PathBuf> {
+    let raw = exe.to_string_lossy();
+    if let Some((prefix, _rest)) = raw.split_once("/Cellar/agy-ghost-prompt/") {
+        if !prefix.is_empty() {
+            return Some(PathBuf::from(prefix).join("bin").join("agy-ghost-prompt"));
+        }
+    }
+    if raw == "/opt/homebrew/bin/agy-ghost-prompt" || raw == "/usr/local/bin/agy-ghost-prompt" {
+        return Some(exe.to_path_buf());
+    }
+    None
+}
+
+pub fn detect_homebrew_bin(exe: &Path) -> Option<PathBuf> {
+    let sym = homebrew_symlink_for_exe(exe)?;
+    if sym.exists() {
+        Some(sym)
+    } else {
+        None
+    }
+}
+
 fn hooks_json_path() -> PathBuf {
     home_dir().join(".gemini").join("config").join("hooks.json")
 }
@@ -178,15 +204,36 @@ fn remove_hooks_json_entry() -> Result<(), String> {
 pub fn run_install() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {}", e))?;
 
-    // 1. Install CLI binary to ~/.local/bin/agy-ghost-prompt
-    let bin_dst = local_bin_path();
-    if let Some(parent) = bin_dst.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir ~/.local/bin: {}", e))?;
-    }
-    if exe != bin_dst {
-        fs::copy(&exe, &bin_dst).map_err(|e| format!("copy binary to {:?}: {}", bin_dst, e))?;
-    }
-    println!("Installed CLI binary: {}", bin_dst.display());
+    // 1. Resolve CLI binary for hooks without creating a ~/.local/bin shadow over Homebrew
+    let local_bin = local_bin_path();
+    let hook_bin = if let Some(brew_bin) = detect_homebrew_bin(&exe) {
+        if local_bin.exists() && local_bin != brew_bin {
+            if let Err(e) = fs::remove_file(&local_bin) {
+                eprintln!(
+                    "Warning: could not remove shadowing binary {}: {}",
+                    local_bin.display(),
+                    e
+                );
+            } else {
+                println!(
+                    "Removed shadowing binary: {} (using Homebrew binary)",
+                    local_bin.display()
+                );
+            }
+        }
+        println!("Using Homebrew CLI binary: {}", brew_bin.display());
+        brew_bin
+    } else {
+        if let Some(parent) = local_bin.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir ~/.local/bin: {}", e))?;
+        }
+        if exe != local_bin {
+            fs::copy(&exe, &local_bin)
+                .map_err(|e| format!("copy binary to {:?}: {}", local_bin, e))?;
+        }
+        println!("Installed CLI binary: {}", local_bin.display());
+        local_bin
+    };
 
     // 2. Package ~/Applications/AgyGhostPrompt.app
     let app_dir = app_bundle_path();
@@ -243,7 +290,7 @@ pub fn run_install() -> Result<(), String> {
     );
 
     // 3. Merge Stop + PreInvocation hooks into ~/.gemini/config/hooks.json
-    merge_hooks_json(&bin_dst)?;
+    merge_hooks_json(&hook_bin)?;
     println!("Updated Antigravity hooks: {}", hooks_json_path().display());
 
     // 4. Write & load LaunchAgent
@@ -373,6 +420,14 @@ pub fn run_uninstall() -> Result<(), String> {
         println!("Removed cache dir: {}", cache.display());
     }
 
+    if Path::new("/opt/homebrew/bin/agy-ghost-prompt").exists()
+        || Path::new("/usr/local/bin/agy-ghost-prompt").exists()
+    {
+        println!(
+            "\nNote: Homebrew formula is still installed. To remove it too, run:\n  brew uninstall agy-ghost-prompt"
+        );
+    }
+
     println!("\nUninstalled agy-ghost-prompt cleanly.");
     Ok(())
 }
@@ -397,5 +452,33 @@ mod tests {
         let cleaned = remove_hooks_value(merged);
         assert!(cleaned.get("my-linter").is_some());
         assert!(cleaned.get("agy-ghost-prompt").is_none());
+    }
+
+    #[test]
+    fn detects_homebrew_unversioned_symlink_for_arm64_and_intel() {
+        assert_eq!(
+            homebrew_symlink_for_exe(Path::new(
+                "/opt/homebrew/Cellar/agy-ghost-prompt/0.3.1/bin/agy-ghost-prompt"
+            )),
+            Some(PathBuf::from("/opt/homebrew/bin/agy-ghost-prompt"))
+        );
+        assert_eq!(
+            homebrew_symlink_for_exe(Path::new(
+                "/usr/local/Cellar/agy-ghost-prompt/0.3.1/bin/agy-ghost-prompt"
+            )),
+            Some(PathBuf::from("/usr/local/bin/agy-ghost-prompt"))
+        );
+        assert_eq!(
+            homebrew_symlink_for_exe(Path::new("/opt/homebrew/bin/agy-ghost-prompt")),
+            Some(PathBuf::from("/opt/homebrew/bin/agy-ghost-prompt"))
+        );
+        assert_eq!(
+            homebrew_symlink_for_exe(Path::new("/Users/dev/.local/bin/agy-ghost-prompt")),
+            None
+        );
+        assert_eq!(
+            homebrew_symlink_for_exe(Path::new("/tmp/agy-ghost-prompt")),
+            None
+        );
     }
 }

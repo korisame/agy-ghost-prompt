@@ -128,6 +128,30 @@ pub fn run_update(check_only: bool) -> Result<(), String> {
         return Ok(());
     }
 
+    // If installed via Homebrew, upgrade through Homebrew so ~/.local/bin never shadows it
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(brew_bin) = crate::install::detect_homebrew_bin(&exe) {
+            println!("Detected Homebrew install ({}); running `brew upgrade`...", brew_bin.display());
+            let brew_status = Command::new("brew")
+                .args(["upgrade", "korisame/tap/agy-ghost-prompt"])
+                .status()
+                .map_err(|e| format!("failed to run brew upgrade: {}", e))?;
+            if !brew_status.success() {
+                return Err(format!("brew upgrade exited with {:?}", brew_status.code()));
+            }
+            println!("Refreshing app bundle, hooks, and LaunchAgent...");
+            let inst = Command::new(&brew_bin)
+                .arg("install")
+                .status()
+                .map_err(|e| format!("failed to run {}: {}", brew_bin.display(), e))?;
+            if !inst.success() {
+                return Err(format!("installer exited with {:?}", inst.code()));
+            }
+            println!("\nUpdated agy-ghost-prompt via Homebrew!");
+            return Ok(());
+        }
+    }
+
     let archive_asset = rel
         .assets
         .iter()
