@@ -60,6 +60,14 @@ pub struct UserConfig {
     pub max_age_secs: u64,
     /// "tab" (default), "right" (Right Arrow), or "both"
     pub accept_key: String,
+    /// Enable Option+Tab to accept and immediately press Return to send
+    pub accept_and_send: bool,
+    /// Show minimal macOS Menu Bar status icon (zero Dock icon, 0.0% idle CPU)
+    pub show_menubar: bool,
+    /// Use your last few locally accepted prompts to match phrasing/brevity style
+    pub personalize_style: bool,
+    /// Temporarily pause ghost suggestions (toggleable from Menu Bar or config.json)
+    pub paused: bool,
     /// Project IDs, workspace folder paths, or folder names where ghost suggestions are disabled
     pub disabled_projects: Vec<String>,
     pub agy_bin: Option<String>,
@@ -73,6 +81,10 @@ impl Default for UserConfig {
             max_chars: DEFAULT_MAX_CHARS,
             max_age_secs: DEFAULT_MAX_AGE_SECS,
             accept_key: "tab".to_string(),
+            accept_and_send: true,
+            show_menubar: true,
+            personalize_style: true,
+            paused: false,
             disabled_projects: Vec::new(),
             agy_bin: None,
         }
@@ -151,6 +163,18 @@ pub fn load_config() -> UserConfig {
         cfg.max_age_secs = DEFAULT_MAX_AGE_SECS;
     }
     cfg
+}
+
+pub fn save_config(cfg: &UserConfig) -> std::io::Result<()> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let pretty = serde_json::to_string_pretty(cfg).map_err(std::io::Error::other)?;
+    fs::write(&tmp, format!("{}\n", pretty))?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
 }
 
 #[cfg(test)]

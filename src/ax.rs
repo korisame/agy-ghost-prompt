@@ -775,3 +775,30 @@ pub fn insert_into_composer(composer: &ComposerInfo, text: &str) -> bool {
 
     true
 }
+
+/// Inserts text into the Antigravity composer and immediately sends it via a Return keypress.
+pub fn insert_and_submit(composer: &ComposerInfo, text: &str) -> bool {
+    if !insert_into_composer(composer, text) {
+        return false;
+    }
+    // Brief settle so Lexical/React commits the inserted Unicode chunks before Return
+    std::thread::sleep(Duration::from_millis(35));
+    const KEYCODE_RETURN: u16 = 36;
+    unsafe {
+        let down = CGEventCreateKeyboardEvent(ptr::null(), KEYCODE_RETURN, true);
+        if down.is_null() {
+            return false;
+        }
+        CGEventSetFlags(down, 0);
+        CGEventPost(K_CG_HID_EVENT_TAP, down);
+        CFRelease(down);
+
+        let up = CGEventCreateKeyboardEvent(ptr::null(), KEYCODE_RETURN, false);
+        if !up.is_null() {
+            CGEventSetFlags(up, 0);
+            CGEventPost(K_CG_HID_EVENT_TAP, up);
+            CFRelease(up);
+        }
+    }
+    true
+}

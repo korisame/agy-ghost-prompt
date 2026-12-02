@@ -1,12 +1,15 @@
 use crate::config::{load_config, DEFAULT_MAX_AGE_SECS};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_AGE_SECS: u64 = DEFAULT_MAX_AGE_SECS; // default 7 days
 const MAX_BY_TITLE_ENTRIES: usize = 100;
+pub const MAX_LOG_BYTES: u64 = 512 * 1024; // 512 KB cap per log file
+const LOG_KEEP_BYTES: usize = 256 * 1024; // keep newest 256 KB on rotation
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SuggestionEntry {
@@ -75,6 +78,37 @@ pub fn state_path() -> PathBuf {
 
 pub fn log_path() -> PathBuf {
     cache_dir().join("daemon.log")
+}
+
+/// Appends a single timestamped line to `path`, rotating cleanly when the file exceeds `MAX_LOG_BYTES`
+/// by keeping the newest `LOG_KEEP_BYTES` aligned to a newline boundary.
+pub fn append_rotated_log_with_cap(path: &Path, msg: &str, max_bytes: u64, keep_bytes: usize) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() >= max_bytes {
+            if let Ok(bytes) = fs::read(path) {
+                let start = bytes.len().saturating_sub(keep_bytes);
+                let aligned = bytes[start..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map(|p| start + p + 1)
+                    .unwrap_or(start);
+                let tmp = path.with_extension(format!("log.{}.tmp", std::process::id()));
+                if fs::write(&tmp, &bytes[aligned..]).is_ok() {
+                    let _ = fs::rename(&tmp, path);
+                }
+            }
+        }
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "[{}] {}", now_secs(), msg);
+    }
+}
+
+pub fn append_rotated_log(path: &Path, msg: &str) {
+    append_rotated_log_with_cap(path, msg, MAX_LOG_BYTES, LOG_KEEP_BYTES);
 }
 
 pub fn now_secs() -> u64 {
@@ -414,5 +448,23 @@ mod tests {
         assert!(pick_suggestion_at(&st, "New Conversation", 5010).is_some());
         assert!(pick_suggestion_at(&st, "Antigravity", 5010).is_some());
         assert!(pick_suggestion_at(&st, "Building AI Follow-Up Prompts", 5010).is_none());
+    }
+
+    #[test]
+    fn rotates_logs_when_exceeding_cap() {
+        let path = std::env::temp_dir().join(format!(
+            "agy-ghost-log-rotate-{}-{}.log",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_file(&path);
+        for i in 0..40 {
+            append_rotated_log_with_cap(&path, &format!("entry-{:03}-payload-data", i), 256, 128);
+        }
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.len() < 320, "log should stay bounded, got {} bytes", content.len());
+        assert!(content.contains("entry-039-payload-data"));
+        assert!(!content.contains("entry-000-payload-data"));
+        let _ = fs::remove_file(&path);
     }
 }

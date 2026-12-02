@@ -4,32 +4,47 @@ mod hook;
 mod install;
 mod overlay;
 mod state;
+mod stats;
+mod update;
 mod worker;
 
 use std::env;
 
 fn print_usage() {
     eprintln!(
-        "Usage: agy-ghost-prompt <command>\n\
+        "agy-ghost-prompt v{}\n\
+         Usage: agy-ghost-prompt <command>\n\
          Commands:\n\
          \x20 install                                Build app bundle, register hooks, and load LaunchAgent\n\
          \x20 uninstall                              Unload LaunchAgent, remove hooks and app bundle\n\
+         \x20 update [--check]                       Check for and install the latest GitHub release\n\
+         \x20 stats [--reset]                        Show (or reset) local acceptance & latency stats\n\
          \x20 hook                                   Antigravity Stop hook entrypoint (reads stdin JSON)\n\
          \x20 clear                                  Antigravity PreInvocation hook entrypoint\n\
          \x20 generate --conversation-id ID --transcript PATH\n\
          \x20 daemon                                 Run macOS ghost-text overlay & Tab interceptor\n\
          \x20 status                                 Inspect Accessibility, Antigravity composer, and state\n\
-         \x20 set-test <text>                        Set a test suggestion for the active Antigravity window"
+         \x20 set-test <text>                        Set a test suggestion for the active Antigravity window\n\
+         \x20 --version                              Print version",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
 fn run_status() {
     let cfg = config::load_config();
+    println!("Version: v{}", env!("CARGO_PKG_VERSION"));
     println!("AXIsProcessTrusted: {}", ax::is_trusted());
     println!("Config file: {}", config::config_path().display());
     println!(
-        "Config: model={} theme={} accept_key={} max_chars={} disabled_projects={:?}",
-        cfg.model, cfg.theme, cfg.accept_key, cfg.max_chars, cfg.disabled_projects
+        "Config: model={} theme={} accept_key={} accept_and_send={} menubar={} paused={} max_chars={} disabled_projects={:?}",
+        cfg.model,
+        cfg.theme,
+        cfg.accept_key,
+        cfg.accept_and_send,
+        cfg.show_menubar,
+        cfg.paused,
+        cfg.max_chars,
+        cfg.disabled_projects
     );
     println!("State file: {}", state::state_path().display());
     if let Some(pid) = ax::any_antigravity_pid() {
@@ -94,6 +109,27 @@ fn main() {
                 eprintln!("uninstall failed: {}", e);
                 std::process::exit(1);
             }
+        }
+        "update" => {
+            let check_only = args.iter().any(|a| a == "--check");
+            if let Err(e) = update::run_update(check_only) {
+                eprintln!("update failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+        "stats" => {
+            if args.iter().any(|a| a == "--reset") {
+                if let Err(e) = stats::reset_stats() {
+                    eprintln!("stats reset failed: {}", e);
+                    std::process::exit(1);
+                }
+                println!("Local stats cleared.");
+            } else {
+                stats::print_stats();
+            }
+        }
+        "--version" | "-V" | "version" => {
+            println!("agy-ghost-prompt {}", env!("CARGO_PKG_VERSION"));
         }
         "hook" => hook::run_hook(),
         "clear" => hook::run_clear_hook(),

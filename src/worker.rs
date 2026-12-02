@@ -5,6 +5,7 @@ use crate::hook::{
     SUGGESTIONS_SCHEMA,
 };
 use crate::state::{cache_dir, clear_suggestion, now_secs, save_suggestion, SuggestionEntry};
+use crate::stats;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -12,13 +13,21 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_TURNS_PER_SESSION: usize = 20;
 const ASK_TIMEOUT_SECS: u64 = 25;
 const PREWARM_TIMEOUT_SECS: u64 = 15;
-/// Recycle warm `agy` process after 15 minutes of wall-clock idle time (also catches Mac sleep/wake).
-const MAX_IDLE_SECS: u64 = 900;
+/// Keep warm `agy` process alive for 60 minutes during active work (sleep/wake recycles proactively).
+const MAX_IDLE_SECS: u64 = 3600;
+
+static WAKE_RECYCLE_QUEUED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Deserialize)]
+struct ControlMessage {
+    control: String,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WorkerJob {
@@ -69,6 +78,24 @@ pub fn try_enqueue(job: &WorkerJob) -> bool {
     };
     line.push('\n');
     stream.write_all(line.as_bytes()).is_ok()
+}
+
+/// Proactively asks the worker thread to recycle and pre-warm `agy` in the background after
+/// macOS wakes from sleep, so the first post-wake prompt responds in ~1.5s instead of 11–15s.
+pub fn request_wake_recycle() {
+    if WAKE_RECYCLE_QUEUED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        // Brief settle delay so Wi-Fi/TLS is back up after macOS wake
+        std::thread::sleep(Duration::from_millis(2500));
+        WAKE_RECYCLE_QUEUED.store(false, Ordering::SeqCst);
+        let sock = socket_path();
+        if let Ok(mut stream) = UnixStream::connect(&sock) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+            let _ = stream.write_all(b"{\"control\":\"wake_recycle\"}\n");
+        }
+    });
 }
 
 /// Reads a single `\n`-delimited line from `fd` into an internal byte buffer with a hard `deadline`.
@@ -271,6 +298,9 @@ impl Drop for WarmAgy {
 
 fn process_job(warm: &mut Option<WarmAgy>, job: &WorkerJob) {
     let cfg = load_config();
+    if cfg.paused {
+        return;
+    }
     let meta = match resolve_conversation_meta_with_rpc(
         &job.conversation_id,
         job.ls_address.as_deref(),
@@ -310,8 +340,14 @@ fn process_job(warm: &mut Option<WarmAgy>, job: &WorkerJob) {
         return;
     };
 
-    let prompt = build_prompt(&snap, true);
+    let style_examples = if cfg.personalize_style {
+        stats::recent_style_examples(3)
+    } else {
+        Vec::new()
+    };
+    let prompt = build_prompt(&snap, true, &style_examples);
     let now = now_secs();
+    let started = Instant::now();
 
     if warm
         .as_ref()
@@ -334,6 +370,9 @@ fn process_job(warm: &mut Option<WarmAgy>, job: &WorkerJob) {
         append_log("warm worker respawning after timeout/error/EOF");
         *warm = WarmAgy::spawn(false);
         resp = warm.as_mut().and_then(|w| w.ask(&prompt));
+    }
+    if resp.is_some() {
+        stats::record_generation(started.elapsed().as_millis() as u64);
     }
 
     if let Some(after) = extract_recent_dialogue(&job.transcript_path) {
@@ -432,7 +471,13 @@ pub fn start_worker_thread() {
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
             if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
-                if let Ok(job) = serde_json::from_str::<WorkerJob>(&line) {
+                if let Ok(ctrl) = serde_json::from_str::<ControlMessage>(&line) {
+                    if ctrl.control == "wake_recycle" {
+                        append_log("proactive wake recycle: pre-warming fresh worker");
+                        drop(warm.take());
+                        warm = WarmAgy::spawn(true);
+                    }
+                } else if let Ok(job) = serde_json::from_str::<WorkerJob>(&line) {
                     process_job(&mut warm, &job);
                 }
             }

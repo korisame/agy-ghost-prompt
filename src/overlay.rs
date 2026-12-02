@@ -1,14 +1,18 @@
 use crate::ax::{self, AXObserverRef, AXUIElementRef, OwnedAXObserver, Rect};
-use crate::config::{config_path, load_config, AcceptKey, UserConfig};
+use crate::config::{config_path, load_config, save_config, AcceptKey, UserConfig};
 use crate::state::{
-    cache_dir, load_state, log_path, now_secs, pick_suggestion, state_path, GhostState,
+    append_rotated_log, cache_dir, load_state, log_path, pick_suggestion, state_path, GhostState,
 };
+use crate::stats;
 use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
-    NSBox, NSBoxType, NSColor, NSFloatingWindowLevel, NSFont, NSLineBreakMode, NSPanel, NSScreen,
-    NSTextAlignment, NSTextField, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSAnimationContext, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
+    NSBackingStoreType, NSBox, NSBoxType, NSColor, NSControlStateValueOff, NSControlStateValueOn,
+    NSFloatingWindowLevel, NSFont, NSImage, NSLineBreakMode, NSMenu, NSMenuDelegate, NSMenuItem,
+    NSPanel, NSScreen, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField,
+    NSVariableStatusItemLength, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
     NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceDidActivateApplicationNotification,
     NSWorkspaceDidDeactivateApplicationNotification, NSWorkspaceDidHideApplicationNotification,
     NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
@@ -21,9 +25,9 @@ use objc2_foundation::{
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::{c_void, CString};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::process::Command;
 use std::ptr;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -58,6 +62,16 @@ const KEYCODE_DOWN: i64 = 125;
 const KEYCODE_X: i64 = 7;
 const KEYCODE_Z: i64 = 6;
 const KEYCODE_V: i64 = 9;
+
+const NARROW_COMPOSER_WIDTH: f64 = 400.0;
+const FADE_IN_SECS: f64 = 0.12;
+
+const MODEL_PRESETS: &[&str] = &[
+    "gemini-4-hydrogen-low",
+    "gemini-4-carbon-low",
+    "gpt-oss-120b-medium",
+    "gemini-3-flash",
+];
 
 #[repr(C)]
 struct CFRunLoopSourceContext {
@@ -109,13 +123,7 @@ extern "C" {
 }
 
 fn daemon_log(msg: &str) {
-    let p = log_path();
-    if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
-        let _ = writeln!(f, "[{}] {}", now_secs(), msg);
-    }
+    append_rotated_log(&log_path(), msg);
 }
 
 fn detect_dark_mode(mtm: MainThreadMarker) -> bool {
@@ -130,8 +138,20 @@ fn detect_dark_mode(mtm: MainThreadMarker) -> bool {
     eff.bestMatchFromAppearancesWithNames(&names).is_some()
 }
 
-fn format_badge(accept_key: AcceptKey, idx: usize, total: usize) -> (String, f64) {
-    if total > 1 {
+/// Formats the right-hand shortcut pill. Uses a compact badge (`1/3 ⇥`) on narrow split panes
+/// (< 400px) so the ghost suggestion gets ~40px more readable room.
+fn format_badge(accept_key: AcceptKey, idx: usize, total: usize, overlay_w: f64) -> (String, f64) {
+    if overlay_w < NARROW_COMPOSER_WIDTH {
+        let glyph = match accept_key {
+            AcceptKey::Right => "→",
+            AcceptKey::Tab | AcceptKey::Both => "⇥",
+        };
+        if total > 1 {
+            (format!("{}/{} {}", idx + 1, total, glyph), 46.0)
+        } else {
+            (glyph.to_string(), 26.0)
+        }
+    } else if total > 1 {
         let label = format!("{}/{} · {}", idx + 1, total, accept_key.badge_text());
         let width = accept_key.badge_width() + 34.0;
         (label, width)
@@ -140,6 +160,39 @@ fn format_badge(accept_key: AcceptKey, idx: usize, total: usize) -> (String, f64
             accept_key.badge_text().to_string(),
             accept_key.badge_width(),
         )
+    }
+}
+
+/// Converts a Quartz/AX global composer rect (origin top-left of primary screen, +Y down) into
+/// an AppKit `NSWindow` frame (origin bottom-left of primary screen, +Y up), clamping horizontally
+/// within the containing monitor across multi-monitor / HiDPI setups.
+fn ax_rect_to_appkit_frame(rect: Rect, primary_h: f64, screen_bounds: &[Rect]) -> Rect {
+    let overlay_h = rect.h.clamp(30.0, 40.0);
+    let mut overlay_w = rect.w.max(140.0);
+    let mut overlay_x = rect.x;
+    let overlay_y = primary_h - (rect.y + overlay_h);
+
+    let cx = overlay_x + overlay_w * 0.5;
+    let cy = overlay_y + overlay_h * 0.5;
+    if let Some(scr) = screen_bounds
+        .iter()
+        .find(|s| cx >= s.x && cx <= s.x + s.w && cy >= s.y && cy <= s.y + s.h)
+    {
+        let min_x = scr.x;
+        let max_right = scr.x + scr.w;
+        if overlay_x < min_x {
+            overlay_x = min_x;
+        }
+        if overlay_x + overlay_w > max_right {
+            overlay_w = (max_right - overlay_x).max(120.0);
+        }
+    }
+
+    Rect {
+        x: overlay_x,
+        y: overlay_y,
+        w: overlay_w,
+        h: overlay_h,
     }
 }
 
@@ -172,6 +225,7 @@ impl OverlayUI {
         panel.setHasShadow(false);
         panel.setIgnoresMouseEvents(true);
         panel.setLevel(NSFloatingWindowLevel);
+        panel.setAlphaValue(0.0);
         panel.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::Transient
@@ -287,13 +341,28 @@ impl OverlayUI {
         }
     }
 
-    fn primary_screen_height(mtm: MainThreadMarker) -> f64 {
+    fn screen_metrics(mtm: MainThreadMarker) -> (f64, Vec<Rect>) {
         let screens = NSScreen::screens(mtm);
-        if let Some(primary) = screens.firstObject() {
-            primary.frame().size.height
-        } else {
-            1080.0
+        let mut bounds = Vec::with_capacity(screens.len());
+        let mut primary_h: Option<f64> = None;
+
+        for scr in screens.iter() {
+            let f = scr.frame();
+            if f.origin.x.abs() < 0.5 && f.origin.y.abs() < 0.5 {
+                primary_h = Some(f.size.height);
+            }
+            bounds.push(Rect {
+                x: f.origin.x,
+                y: f.origin.y,
+                w: f.size.width,
+                h: f.size.height,
+            });
         }
+
+        let resolved_primary_h = primary_h
+            .or_else(|| screens.firstObject().map(|s| s.frame().size.height))
+            .unwrap_or(1080.0);
+        (resolved_primary_h, bounds)
     }
 
     fn show(
@@ -307,22 +376,24 @@ impl OverlayUI {
     ) {
         self.apply_theme(detect_dark_mode(mtm));
 
-        let (badge_text, badge_w) = format_badge(accept_key, idx, total);
-        let screen_h = Self::primary_screen_height(mtm);
-        let overlay_h = rect.h.clamp(30.0, 40.0);
-        let overlay_w = rect.w.max(140.0);
-        let overlay_x = rect.x;
-        let overlay_y = screen_h - (rect.y + overlay_h);
+        let (primary_h, screen_bounds) = Self::screen_metrics(mtm);
+        let appkit_frame = ax_rect_to_appkit_frame(rect, primary_h, &screen_bounds);
+        let overlay_x = appkit_frame.x;
+        let overlay_y = appkit_frame.y;
+        let overlay_w = appkit_frame.w;
+        let overlay_h = appkit_frame.h;
+
+        let (badge_text, badge_w) = format_badge(accept_key, idx, total, overlay_w);
 
         let badge_changed = self.last_badge != badge_text;
         let needs_layout = badge_changed
             || self
                 .last_rect
                 .map(|r| {
-                    (r.x - rect.x).abs() > 0.5
-                        || (r.y - rect.y).abs() > 0.5
-                        || (r.w - rect.w).abs() > 0.5
-                        || (r.h - rect.h).abs() > 0.5
+                    (r.x - appkit_frame.x).abs() > 0.5
+                        || (r.y - appkit_frame.y).abs() > 0.5
+                        || (r.w - appkit_frame.w).abs() > 0.5
+                        || (r.h - appkit_frame.h).abs() > 0.5
                 })
                 .unwrap_or(true);
 
@@ -360,7 +431,7 @@ impl OverlayUI {
                 NSPoint::new(8.0, label_y),
                 NSSize::new(label_w, label_h),
             ));
-            self.last_rect = Some(rect);
+            self.last_rect = Some(appkit_frame);
         }
 
         if self.last_text != text {
@@ -369,7 +440,15 @@ impl OverlayUI {
         }
 
         if !self.visible {
+            self.panel.setAlphaValue(0.0);
             self.panel.orderFrontRegardless();
+            NSAnimationContext::beginGrouping();
+            NSAnimationContext::currentContext().setDuration(FADE_IN_SECS);
+            unsafe {
+                let anim: *mut AnyObject = msg_send![&*self.panel, animator];
+                let _: () = msg_send![anim, setAlphaValue: 1.0_f64];
+            }
+            NSAnimationContext::endGrouping();
             self.visible = true;
             daemon_log(&format!(
                 "overlay shown [{}/{}] at ({:.0},{:.0},{:.0}x{:.0}): {:?}",
@@ -386,10 +465,306 @@ impl OverlayUI {
 
     fn hide(&mut self) {
         if self.visible {
+            self.panel.setAlphaValue(0.0);
             self.panel.orderOut(None);
             self.visible = false;
         }
     }
+}
+
+struct StatusBarUI {
+    item: Retained<NSStatusItem>,
+    _menu: Retained<NSMenu>,
+}
+
+impl StatusBarUI {
+    fn new(mtm: MainThreadMarker, target: &EventTarget, paused: bool) -> Self {
+        let bar = NSStatusBar::systemStatusBar();
+        let item = bar.statusItemWithLength(NSVariableStatusItemLength);
+        let menu = NSMenu::initWithTitle(mtm.alloc::<NSMenu>(), &NSString::from_str("agy-ghost-prompt"));
+        let delegate: &ProtocolObject<dyn NSMenuDelegate> = ProtocolObject::from_ref(target);
+        menu.setDelegate(Some(delegate));
+        item.setMenu(Some(&menu));
+        let ui = Self { item, _menu: menu };
+        ui.update_icon(mtm, paused);
+        ui
+    }
+
+    fn update_icon(&self, mtm: MainThreadMarker, paused: bool) {
+        if let Some(btn) = self.item.button(mtm) {
+            let sym_name = NSString::from_str("arrow.right.to.line");
+            let desc = NSString::from_str("agy-ghost-prompt");
+            if let Some(img) =
+                NSImage::imageWithSystemSymbolName_accessibilityDescription(&sym_name, Some(&desc))
+            {
+                img.setTemplate(true);
+                btn.setImage(Some(&img));
+                btn.setTitle(&NSString::from_str(""));
+            } else {
+                btn.setTitle(&NSString::from_str("⇥"));
+            }
+            btn.setAlphaValue(if paused { 0.42 } else { 1.0 });
+        }
+    }
+}
+
+impl Drop for StatusBarUI {
+    fn drop(&mut self) {
+        NSStatusBar::systemStatusBar().removeStatusItem(&self.item);
+    }
+}
+
+fn make_menu_item(
+    mtm: MainThreadMarker,
+    title: &str,
+    action: Option<objc2::runtime::Sel>,
+    target: Option<&EventTarget>,
+    checked: bool,
+    represented: Option<&str>,
+) -> Retained<NSMenuItem> {
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc::<NSMenuItem>(),
+            &NSString::from_str(title),
+            action,
+            &NSString::from_str(""),
+        )
+    };
+    if let Some(t) = target {
+        let obj: &AnyObject = t;
+        unsafe { item.setTarget(Some(obj)) };
+    }
+    if action.is_none() {
+        item.setEnabled(false);
+    }
+    if checked {
+        item.setState(NSControlStateValueOn);
+    } else {
+        item.setState(NSControlStateValueOff);
+    }
+    if let Some(rep) = represented {
+        let s = NSString::from_str(rep);
+        let obj: &AnyObject = &s;
+        unsafe {
+            let _: () = msg_send![&*item, setRepresentedObject: obj];
+        }
+    }
+    item
+}
+
+fn represented_string(item: &NSMenuItem) -> Option<String> {
+    let obj = item.representedObject()?;
+    let ns: Option<&NSString> = obj.downcast_ref::<NSString>();
+    ns.map(|s| s.to_string())
+}
+
+fn rebuild_status_menu(mtm: MainThreadMarker, menu: &NSMenu, target: &EventTarget) {
+    menu.removeAllItems();
+    let cfg = load_config();
+    let st = stats::load_stats();
+
+    let header = format!("agy-ghost-prompt v{}", env!("CARGO_PKG_VERSION"));
+    menu.addItem(&make_menu_item(mtm, &header, None, None, false, None));
+
+    let avg_part = match st.avg_generation_ms() {
+        Some(ms) => format!(" · avg {:.1}s", ms as f64 / 1000.0),
+        None => String::new(),
+    };
+    let stats_line = format!(
+        "Accepted: {}/{} ({:.0}%){}",
+        st.accepted_count,
+        st.shown_count,
+        st.acceptance_rate_pct(),
+        avg_part
+    );
+    menu.addItem(&make_menu_item(mtm, &stats_line, None, None, false, None));
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    let pause_title = if cfg.paused {
+        "Resume Ghost Prompts"
+    } else {
+        "Pause Ghost Prompts"
+    };
+    menu.addItem(&make_menu_item(
+        mtm,
+        pause_title,
+        Some(objc2::sel!(onTogglePause:)),
+        Some(target),
+        false,
+        None,
+    ));
+
+    menu.addItem(&make_menu_item(
+        mtm,
+        "Option+Tab Accept & Send",
+        Some(objc2::sel!(onToggleAcceptAndSend:)),
+        Some(target),
+        cfg.accept_and_send,
+        None,
+    ));
+
+    menu.addItem(&make_menu_item(
+        mtm,
+        "Match My Phrasing Style",
+        Some(objc2::sel!(onTogglePersonalize:)),
+        Some(target),
+        cfg.personalize_style,
+        None,
+    ));
+
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    // Model submenu
+    let model_item = make_menu_item(mtm, "Model", None, None, false, None);
+    model_item.setEnabled(true);
+    let model_menu = NSMenu::initWithTitle(mtm.alloc::<NSMenu>(), &NSString::from_str("Model"));
+    let mut preset_matched = false;
+    for preset in MODEL_PRESETS {
+        let active = cfg.model == *preset;
+        if active {
+            preset_matched = true;
+        }
+        model_menu.addItem(&make_menu_item(
+            mtm,
+            preset,
+            Some(objc2::sel!(onSelectModel:)),
+            Some(target),
+            active,
+            Some(preset),
+        ));
+    }
+    if !preset_matched && !cfg.model.is_empty() {
+        model_menu.addItem(&NSMenuItem::separatorItem(mtm));
+        model_menu.addItem(&make_menu_item(
+            mtm,
+            &cfg.model,
+            Some(objc2::sel!(onSelectModel:)),
+            Some(target),
+            true,
+            Some(&cfg.model),
+        ));
+    }
+    model_item.setSubmenu(Some(&model_menu));
+    menu.addItem(&model_item);
+
+    // Accept Key submenu
+    let key_item = make_menu_item(mtm, "Accept Key", None, None, false, None);
+    key_item.setEnabled(true);
+    let key_menu = NSMenu::initWithTitle(mtm.alloc::<NSMenu>(), &NSString::from_str("Accept Key"));
+    for (label, val) in [
+        ("Tab", "tab"),
+        ("Right Arrow (→)", "right"),
+        ("Both (Tab or →)", "both"),
+    ] {
+        let active = cfg.accept_key.eq_ignore_ascii_case(val);
+        key_menu.addItem(&make_menu_item(
+            mtm,
+            label,
+            Some(objc2::sel!(onSelectAcceptKey:)),
+            Some(target),
+            active,
+            Some(val),
+        ));
+    }
+    key_item.setSubmenu(Some(&key_menu));
+    menu.addItem(&key_item);
+
+    // Theme submenu
+    let theme_item = make_menu_item(mtm, "Theme", None, None, false, None);
+    theme_item.setEnabled(true);
+    let theme_menu = NSMenu::initWithTitle(mtm.alloc::<NSMenu>(), &NSString::from_str("Theme"));
+    for (label, val) in [("Auto (macOS)", "auto"), ("Dark", "dark"), ("Light", "light")] {
+        let active = cfg.theme.eq_ignore_ascii_case(val);
+        theme_menu.addItem(&make_menu_item(
+            mtm,
+            label,
+            Some(objc2::sel!(onSelectTheme:)),
+            Some(target),
+            active,
+            Some(val),
+        ));
+    }
+    theme_item.setSubmenu(Some(&theme_menu));
+    menu.addItem(&theme_item);
+
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    menu.addItem(&make_menu_item(
+        mtm,
+        "Open Config…",
+        Some(objc2::sel!(onOpenConfig:)),
+        Some(target),
+        false,
+        None,
+    ));
+    menu.addItem(&make_menu_item(
+        mtm,
+        "Open Logs Folder",
+        Some(objc2::sel!(onOpenLogs:)),
+        Some(target),
+        false,
+        None,
+    ));
+    menu.addItem(&make_menu_item(
+        mtm,
+        "Check for Updates…",
+        Some(objc2::sel!(onCheckUpdates:)),
+        Some(target),
+        false,
+        None,
+    ));
+
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    menu.addItem(&make_menu_item(
+        mtm,
+        "Hide Menu Bar Icon",
+        Some(objc2::sel!(onHideMenuBar:)),
+        Some(target),
+        false,
+        None,
+    ));
+    menu.addItem(&make_menu_item(
+        mtm,
+        "Restart Daemon",
+        Some(objc2::sel!(onRestartDaemon:)),
+        Some(target),
+        false,
+        None,
+    ));
+}
+
+fn update_config_live<F: FnOnce(&mut UserConfig)>(mtm: MainThreadMarker, f: F) {
+    let mut cfg = load_config();
+    f(&mut cfg);
+    if let Err(e) = save_config(&cfg) {
+        daemon_log(&format!("save_config error: {}", e));
+        return;
+    }
+    STATE.with(|cell| {
+        if let Some(ref mut st) = *cell.borrow_mut() {
+            st.user_config = cfg.clone();
+            st.config_mtime = fs::metadata(config_path()).ok().and_then(|m| m.modified().ok());
+            sync_menubar(mtm, st);
+            if st.user_config.paused {
+                st.ui.hide();
+                st.active = None;
+            }
+        }
+    });
+    schedule_refresh(0.05);
+}
+
+fn send_macos_notification(title: &str, body: &str) {
+    let esc_title = title.replace('\\', "\\\\").replace('"', "\\\"");
+    let esc_body = body.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "display notification \"{}\" with title \"{}\"",
+        esc_body, esc_title
+    );
+    let _ = Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .status();
 }
 
 struct ActiveSuggestion {
@@ -402,6 +777,7 @@ struct ActiveSuggestion {
 
 struct DaemonState {
     ui: OverlayUI,
+    status_bar: Option<StatusBarUI>,
     ghost_state: GhostState,
     state_mtime: Option<SystemTime>,
     user_config: UserConfig,
@@ -410,6 +786,7 @@ struct DaemonState {
     last_ax_rearm_at: Option<Instant>,
     last_window_title: String,
     dismissed: HashSet<(u64, String)>,
+    shown_batches: HashSet<(u64, String)>,
     active: Option<ActiveSuggestion>,
     tap_port: CFMachPortRef,
     event_target: Retained<EventTarget>,
@@ -418,6 +795,18 @@ struct DaemonState {
 
 thread_local! {
     static STATE: RefCell<Option<DaemonState>> = const { RefCell::new(None) };
+}
+
+fn sync_menubar(mtm: MainThreadMarker, st: &mut DaemonState) {
+    if st.user_config.show_menubar {
+        if let Some(ref sb) = st.status_bar {
+            sb.update_icon(mtm, st.user_config.paused);
+        } else {
+            st.status_bar = Some(StatusBarUI::new(mtm, &st.event_target, st.user_config.paused));
+        }
+    } else if st.status_bar.is_some() {
+        st.status_bar = None;
+    }
 }
 
 fn schedule_refresh(delay_secs: f64) {
@@ -487,6 +876,12 @@ extern "C" fn event_tap_callback(
                 | K_CG_EVENT_FLAG_MASK_CONTROL
                 | K_CG_EVENT_FLAG_MASK_ALTERNATE))
             == 0;
+    let option_only = (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0
+        && (flags
+            & (K_CG_EVENT_FLAG_MASK_COMMAND
+                | K_CG_EVENT_FLAG_MASK_CONTROL
+                | K_CG_EVENT_FLAG_MASK_SHIFT))
+            == 0;
     let cmd_only = (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0
         && (flags & (K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_ALTERNATE)) == 0;
     let has_mods = (flags
@@ -497,8 +892,10 @@ extern "C" fn event_tap_callback(
         != 0;
 
     let mut swallow = false;
-    let mut to_insert: Option<(i32, String)> = None;
+    let mut to_insert: Option<(i32, String, bool)> = None;
     let mut recheck_delay: Option<f64> = None;
+    let mut stat_cycled = false;
+    let mut stat_dismissed = false;
 
     STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -515,8 +912,7 @@ extern "C" fn event_tap_callback(
                     }
                 } else if keycode == KEYCODE_BACKSPACE
                     || keycode == KEYCODE_FORWARD_DELETE
-                    || (cmd_only
-                        && matches!(keycode, KEYCODE_X | KEYCODE_Z | KEYCODE_V))
+                    || (cmd_only && matches!(keycode, KEYCODE_X | KEYCODE_Z | KEYCODE_V))
                 {
                     // Chromium/Lexical doesn't always fire AXValueChanged when deleted back to empty:
                     // schedule one single 90ms recheck (zero polling when idle).
@@ -558,11 +954,13 @@ extern "C" fn event_tap_callback(
                 st.ui.show(mtm, rect, &text, accept_key, idx, len);
             }
             daemon_log(&format!("cycled [{}/{}]: {:?}", idx + 1, len, text));
+            stat_cycled = true;
             swallow = true;
             return;
         }
 
-        if st.user_config.parsed_accept_key().matches_keycode(keycode) && !has_mods {
+        // Option+Tab -> Accept & Send immediately (when enabled)
+        if st.user_config.accept_and_send && keycode == KEYCODE_TAB && option_only {
             let pid = active.pid;
             let text = active.suggestions[active.selected_idx].clone();
             let key = active.key.clone();
@@ -570,26 +968,54 @@ extern "C" fn event_tap_callback(
             st.active = None;
             st.ui.hide();
             swallow = true;
-            to_insert = Some((pid, text));
+            to_insert = Some((pid, text, true));
+        } else if st.user_config.parsed_accept_key().matches_keycode(keycode) && !has_mods {
+            let pid = active.pid;
+            let text = active.suggestions[active.selected_idx].clone();
+            let key = active.key.clone();
+            st.dismissed.insert(key);
+            st.active = None;
+            st.ui.hide();
+            swallow = true;
+            to_insert = Some((pid, text, false));
         } else if keycode == KEYCODE_ESCAPE && !has_mods {
             let key = active.key.clone();
             st.dismissed.insert(key);
             st.active = None;
             st.ui.hide();
+            stat_dismissed = true;
         } else if (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL)) == 0 {
             st.ui.hide();
             st.active = None;
         }
     });
 
+    if stat_cycled {
+        std::thread::spawn(stats::record_cycled);
+    }
+    if stat_dismissed {
+        std::thread::spawn(stats::record_dismissed);
+    }
+
     if let Some(delay) = recheck_delay {
         schedule_refresh(delay);
     }
 
-    if let Some((pid, text)) = to_insert {
+    if let Some((pid, text, and_send)) = to_insert {
         if let Some(composer) = ax::inspect_composer(pid) {
-            let ok = ax::insert_into_composer(&composer, &text);
-            daemon_log(&format!("Accepted (inserted={}): {:?}", ok, text));
+            let ok = if and_send {
+                ax::insert_and_submit(&composer, &text)
+            } else {
+                ax::insert_into_composer(&composer, &text)
+            };
+            daemon_log(&format!(
+                "Accepted (inserted={}, sent={}): {:?}",
+                ok, and_send, text
+            ));
+            if ok {
+                let recorded = text.clone();
+                std::thread::spawn(move || stats::record_accepted(&recorded, and_send));
+            }
         } else {
             daemon_log("Accepted but composer not found");
         }
@@ -613,6 +1039,8 @@ fn ensure_observer_attached(st: &mut DaemonState, pid: i32) {
 }
 
 fn refresh_overlay(mtm: MainThreadMarker) {
+    let mut newly_shown = false;
+
     STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ref mut st) = *borrow else {
@@ -634,6 +1062,13 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         if st.config_mtime != cfg_mtime {
             st.user_config = load_config();
             st.config_mtime = cfg_mtime;
+            sync_menubar(mtm, st);
+        }
+
+        if st.user_config.paused {
+            st.ui.hide();
+            st.active = None;
+            return;
         }
 
         let Some(pid) = ax::frontmost_antigravity_pid() else {
@@ -724,6 +1159,14 @@ fn refresh_overlay(mtm: MainThreadMarker) {
             .map(|a| a.selected_idx)
             .unwrap_or(0);
 
+        if entry.conversation_id != "test" && st.shown_batches.insert(key.clone()) {
+            if st.shown_batches.len() > 256 {
+                st.shown_batches.clear();
+                st.shown_batches.insert(key.clone());
+            }
+            newly_shown = true;
+        }
+
         let text = suggestions[selected_idx].clone();
         let total = suggestions.len();
         let accept_key = st.user_config.parsed_accept_key();
@@ -737,6 +1180,10 @@ fn refresh_overlay(mtm: MainThreadMarker) {
             key,
         });
     });
+
+    if newly_shown {
+        std::thread::spawn(stats::record_shown);
+    }
 }
 
 /// Zero-CPU kernel kqueue watcher for state.json and config.json directory mutations.
@@ -821,6 +1268,14 @@ define_class!(
 
     unsafe impl NSObjectProtocol for EventTarget {}
 
+    unsafe impl NSMenuDelegate for EventTarget {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            let mtm = MainThreadMarker::from(self);
+            rebuild_status_menu(mtm, menu, self);
+        }
+    }
+
     impl EventTarget {
         #[unsafe(method(onRefreshTimer:))]
         fn on_refresh_timer(&self, _timer: &NSTimer) {
@@ -862,8 +1317,108 @@ define_class!(
                     st.active = None;
                 }
             });
-            daemon_log("wake detected; re-enabled event tap and reset AXObserver");
+            daemon_log("wake detected; re-enabled event tap, reset AXObserver, scheduling worker pre-warm");
+            crate::worker::request_wake_recycle();
             schedule_refresh(0.45);
+        }
+
+        #[unsafe(method(onTogglePause:))]
+        fn on_toggle_pause(&self, _sender: &NSMenuItem) {
+            let mtm = MainThreadMarker::from(self);
+            update_config_live(mtm, |cfg| cfg.paused = !cfg.paused);
+        }
+
+        #[unsafe(method(onToggleAcceptAndSend:))]
+        fn on_toggle_accept_and_send(&self, _sender: &NSMenuItem) {
+            let mtm = MainThreadMarker::from(self);
+            update_config_live(mtm, |cfg| cfg.accept_and_send = !cfg.accept_and_send);
+        }
+
+        #[unsafe(method(onTogglePersonalize:))]
+        fn on_toggle_personalize(&self, _sender: &NSMenuItem) {
+            let mtm = MainThreadMarker::from(self);
+            update_config_live(mtm, |cfg| cfg.personalize_style = !cfg.personalize_style);
+        }
+
+        #[unsafe(method(onSelectModel:))]
+        fn on_select_model(&self, sender: &NSMenuItem) {
+            let mtm = MainThreadMarker::from(self);
+            if let Some(model) = represented_string(sender) {
+                update_config_live(mtm, |cfg| cfg.model = model);
+            }
+        }
+
+        #[unsafe(method(onSelectAcceptKey:))]
+        fn on_select_accept_key(&self, sender: &NSMenuItem) {
+            let mtm = MainThreadMarker::from(self);
+            if let Some(key) = represented_string(sender) {
+                update_config_live(mtm, |cfg| cfg.accept_key = key);
+            }
+        }
+
+        #[unsafe(method(onSelectTheme:))]
+        fn on_select_theme(&self, sender: &NSMenuItem) {
+            let mtm = MainThreadMarker::from(self);
+            if let Some(theme) = represented_string(sender) {
+                update_config_live(mtm, |cfg| cfg.theme = theme);
+            }
+        }
+
+        #[unsafe(method(onOpenConfig:))]
+        fn on_open_config(&self, _sender: &NSMenuItem) {
+            let path = config_path();
+            if !path.exists() {
+                let _ = save_config(&load_config());
+            }
+            let _ = Command::new("/usr/bin/open").arg(&path).spawn();
+        }
+
+        #[unsafe(method(onOpenLogs:))]
+        fn on_open_logs(&self, _sender: &NSMenuItem) {
+            let dir = cache_dir();
+            let _ = fs::create_dir_all(&dir);
+            let _ = Command::new("/usr/bin/open").arg(&dir).spawn();
+        }
+
+        #[unsafe(method(onCheckUpdates:))]
+        fn on_check_updates(&self, _sender: &NSMenuItem) {
+            std::thread::spawn(|| match crate::update::check_latest_release() {
+                Ok(rel) => {
+                    let current = env!("CARGO_PKG_VERSION");
+                    if crate::update::is_newer_version(current, &rel.tag_name) {
+                        send_macos_notification(
+                            "agy-ghost-prompt",
+                            &format!(
+                                "Update {} available (run `agy-ghost-prompt update`)",
+                                rel.tag_name
+                            ),
+                        );
+                        let _ = Command::new("/usr/bin/open").arg(&rel.html_url).spawn();
+                    } else {
+                        send_macos_notification(
+                            "agy-ghost-prompt",
+                            &format!("You are up to date (v{}).", current),
+                        );
+                    }
+                }
+                Err(e) => {
+                    daemon_log(&format!("update check failed: {}", e));
+                    send_macos_notification("agy-ghost-prompt", "Update check failed (offline?)");
+                }
+            });
+        }
+
+        #[unsafe(method(onHideMenuBar:))]
+        fn on_hide_menubar(&self, _sender: &NSMenuItem) {
+            let mtm = MainThreadMarker::from(self);
+            update_config_live(mtm, |cfg| cfg.show_menubar = false);
+        }
+
+        #[unsafe(method(onRestartDaemon:))]
+        fn on_restart_daemon(&self, _sender: &NSMenuItem) {
+            daemon_log("restart requested from menu bar; exiting for launchd respawn");
+            // LaunchAgent KeepAlive.SuccessfulExit=false restarts cleanly within ThrottleInterval
+            std::process::exit(1);
         }
     }
 );
@@ -972,6 +1527,11 @@ pub fn run_daemon() {
     let initial_mtime = fs::metadata(state_path()).ok().and_then(|m| m.modified().ok());
     let initial_cfg = load_config();
     let initial_cfg_mtime = fs::metadata(config_path()).ok().and_then(|m| m.modified().ok());
+    let initial_status_bar = if initial_cfg.show_menubar {
+        Some(StatusBarUI::new(mtm, &target, initial_cfg.paused))
+    } else {
+        None
+    };
     let initial_observer = ax::any_antigravity_pid().and_then(|pid| {
         let obs = ax::attach_ax_observer(pid, ax_observer_callback);
         if obs.is_some() {
@@ -983,6 +1543,7 @@ pub fn run_daemon() {
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(DaemonState {
             ui,
+            status_bar: initial_status_bar,
             ghost_state: initial_state,
             state_mtime: initial_mtime,
             user_config: initial_cfg,
@@ -991,6 +1552,7 @@ pub fn run_daemon() {
             last_ax_rearm_at: None,
             last_window_title: String::new(),
             dismissed: HashSet::new(),
+            shown_batches: HashSet::new(),
             active: None,
             tap_port: tap,
             event_target: target,
@@ -1002,7 +1564,8 @@ pub fn run_daemon() {
     crate::worker::start_worker_thread();
 
     daemon_log(&format!(
-        "daemon started [event-driven AXObserver+kqueue] (pid={}, dark_mode={})",
+        "daemon started v{} [event-driven AXObserver+kqueue] (pid={}, dark_mode={})",
+        env!("CARGO_PKG_VERSION"),
         std::process::id(),
         STATE.with(|c| c.borrow().as_ref().map(|s| s.ui.dark_mode).unwrap_or(false))
     ));
@@ -1011,4 +1574,87 @@ pub fn run_daemon() {
     schedule_refresh(0.05);
 
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_badge_triggers_on_narrow_composer() {
+        let (narrow_multi, narrow_w) = format_badge(AcceptKey::Tab, 0, 3, 280.0);
+        assert_eq!(narrow_multi, "1/3 ⇥");
+        assert!(narrow_w < 50.0);
+
+        let (narrow_single, narrow_sw) = format_badge(AcceptKey::Right, 0, 1, 300.0);
+        assert_eq!(narrow_single, "→");
+        assert!(narrow_sw < 30.0);
+
+        let (wide_multi, wide_w) = format_badge(AcceptKey::Tab, 1, 3, 758.0);
+        assert_eq!(wide_multi, "2/3 · ⇥ Tab");
+        assert!(wide_w > 80.0);
+    }
+
+    #[test]
+    fn converts_ax_rects_across_multi_monitor_layouts() {
+        let primary = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1512.0,
+            h: 982.0,
+        };
+        let ext_right = Rect {
+            x: 1512.0,
+            y: 0.0,
+            w: 2560.0,
+            h: 1440.0,
+        };
+        let ext_above = Rect {
+            x: 0.0,
+            y: 982.0,
+            w: 2560.0,
+            h: 1440.0,
+        };
+        let screens = [primary, ext_right, ext_above];
+
+        // Primary display composer
+        let f1 = ax_rect_to_appkit_frame(
+            Rect {
+                x: 300.0,
+                y: 840.0,
+                w: 700.0,
+                h: 40.0,
+            },
+            982.0,
+            &screens,
+        );
+        assert!((f1.x - 300.0).abs() < 0.1);
+        assert!((f1.y - 102.0).abs() < 0.1);
+
+        // External display stacked ABOVE primary (negative AX y -> AppKit y > primary_h)
+        let f2 = ax_rect_to_appkit_frame(
+            Rect {
+                x: 400.0,
+                y: -200.0,
+                w: 700.0,
+                h: 40.0,
+            },
+            982.0,
+            &screens,
+        );
+        assert!((f2.y - 1142.0).abs() < 0.1);
+
+        // External display to the RIGHT, clamped horizontally if overflowing right edge
+        let f3 = ax_rect_to_appkit_frame(
+            Rect {
+                x: 3600.0,
+                y: 500.0,
+                w: 600.0,
+                h: 40.0,
+            },
+            982.0,
+            &screens,
+        );
+        assert!((f3.x + f3.w - (1512.0 + 2560.0)).abs() < 0.1);
+    }
 }

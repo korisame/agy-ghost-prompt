@@ -4,15 +4,24 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and publish (e.g. v0.3.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   build-macos-universal:
-    runs-on: macos-latest
+    runs-on: macos-14
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -29,7 +38,7 @@ jobs:
 
       - name: Create macOS universal binary and release archives
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           mkdir -p dist/universal dist/arm64
 
@@ -54,6 +63,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
           files: |
             dist/agy-ghost-prompt-*-macos-universal.tar.gz

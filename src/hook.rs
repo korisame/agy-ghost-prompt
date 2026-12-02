@@ -1,18 +1,19 @@
 use crate::ax;
 use crate::config::load_config;
 use crate::state::{
-    cache_dir, clear_suggestion, is_generic_window_title, known_title_for_conversation, load_state,
-    normalize_title, now_secs, save_suggestion, title_belongs_to_other_conversation, titles_match,
-    SuggestionEntry,
+    append_rotated_log, cache_dir, clear_suggestion, is_generic_window_title,
+    known_title_for_conversation, load_state, normalize_title, now_secs, save_suggestion,
+    title_belongs_to_other_conversation, titles_match, SuggestionEntry,
 };
+use crate::stats;
 use crate::worker::{self, WorkerJob};
 use serde::Deserialize;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io::{self, Read};
 use std::process::{Command, Stdio};
 use std::ptr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[link(name = "sqlite3")]
 extern "C" {
@@ -114,15 +115,7 @@ struct ConvState {
 }
 
 pub fn append_log(msg: &str) {
-    let dir = cache_dir();
-    let _ = fs::create_dir_all(&dir);
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("hook.log"))
-    {
-        let _ = writeln!(f, "[{}] {}", now_secs(), msg);
-    }
+    append_rotated_log(&cache_dir().join("hook.log"), msg);
 }
 
 /// Fast synchronous entrypoint for Antigravity's PreInvocation hook.
@@ -167,6 +160,10 @@ pub fn run_hook() {
 
         if should_run && !input.transcript_path.is_empty() {
             let cfg = load_config();
+            if cfg.paused {
+                println!("{{}}");
+                return;
+            }
             let mut cands: Vec<&str> = input.workspace_paths.iter().map(String::as_str).collect();
             if !input.cwd.is_empty() {
                 cands.push(&input.cwd);
@@ -234,6 +231,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 pub struct DialogueSnapshot {
     pub dialogue: String,
+    pub latest_user_message: String,
     pub recent_user_messages: String,
     pub user_turn_count: usize,
 }
@@ -268,6 +266,7 @@ pub fn extract_recent_dialogue(transcript_path: &str) -> Option<DialogueSnapshot
         return None;
     }
 
+    let latest_user_message = user_msgs.last().cloned().unwrap_or_default();
     let u_start = user_msgs.len().saturating_sub(3);
     let recent_user_messages = user_msgs[u_start..].join(" | ");
 
@@ -282,6 +281,7 @@ pub fn extract_recent_dialogue(transcript_path: &str) -> Option<DialogueSnapshot
 
     Some(DialogueSnapshot {
         dialogue,
+        latest_user_message,
         recent_user_messages,
         user_turn_count,
     })
@@ -817,23 +817,47 @@ fn resolve_conversation_title_rpc(
     Ok(title)
 }
 
-pub fn build_prompt(snap: &DialogueSnapshot, warm_session: bool) -> String {
+pub fn build_prompt(
+    snap: &DialogueSnapshot,
+    warm_session: bool,
+    style_examples: &[String],
+) -> String {
     let prefix = if warm_session {
         "Ignore all prior messages in this helper session. Evaluate ONLY the conversation snippet below.\n"
     } else {
         ""
+    };
+    let lang_anchor = if !snap.latest_user_message.is_empty() {
+        snap.latest_user_message.as_str()
+    } else {
+        snap.recent_user_messages.as_str()
+    };
+    let style_line = if style_examples.is_empty() {
+        String::new()
+    } else {
+        let joined = style_examples
+            .iter()
+            .map(|s| format!("{:?}", s))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "- Style reference (past prompts this user liked — match their brevity/directness ONLY; never copy their topic or override the language rule): [{}]\n",
+            joined
+        )
     };
     format!(
         "{}You are predicting the top 3 most likely next messages the USER will type into the chat composer right now, ranked from most likely (#1) to third most likely (#3), like Codex/Claude ghost-text autocomplete.\n\
          Rules:\n\
          - Write every suggestion from the USER's perspective (an actionable command, direct answer/confirmation, or short follow-up question the user would send to the assistant — NEVER a question from the assistant to the user).\n\
          - Make the 3 suggestions genuinely distinct: #1 = most likely immediate next action or direct answer; #2 = strong alternative or refinement; #3 = natural verification, diff check, or follow-up question.\n\
-         - CRITICAL LANGUAGE RULE: Look at the user's recent messages below (\"{}\"). Detect the exact language the user writes in this chat (e.g. Italian vs English) and write ALL suggestions STRICTLY in THAT SAME language — even if code, file names, or the assistant's reply contain another language.\n\
+         - CRITICAL LANGUAGE RULE: Look at the user's MOST RECENT message (\"{}\"). Write ALL suggestions STRICTLY in THAT EXACT language (e.g. if they just switched between Italian and English, switch immediately on this turn — even if earlier messages, code, or the assistant's reply use another language).\n\
+         {}\
          - Match the user's casual/direct tone. Each suggestion should be one concise line (4 to 14 words, max 95 characters), with no markdown or bullets.\n\
          - Respond ONLY with a raw JSON object matching {{\"suggestions\":[\"...\",\"...\",\"...\"]}} (no prose, no code fences). If no natural follow-up exists, output {{\"suggestions\":[]}}.\n\n\
          Recent conversation:\n{}",
         prefix,
-        snap.recent_user_messages,
+        lang_anchor,
+        style_line,
         snap.dialogue
     )
 }
@@ -879,7 +903,13 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
     };
 
     let model = cfg.model.clone();
-    let prompt = build_prompt(&snap, false);
+    let style_examples = if cfg.personalize_style {
+        stats::recent_style_examples(3)
+    } else {
+        Vec::new()
+    };
+    let prompt = build_prompt(&snap, false, &style_examples);
+    let started = Instant::now();
 
     let agy_bin = resolve_agy_bin();
     let output = Command::new(&agy_bin)
@@ -938,6 +968,7 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
 
     match output {
         Ok(out) if out.status.success() => {
+            stats::record_generation(started.elapsed().as_millis() as u64);
             let stdout = String::from_utf8_lossy(&out.stdout);
             let suggestions = if let Ok(parsed) = serde_json::from_str::<PrintJsonOutput>(&stdout) {
                 parse_suggestions(parsed.structured_output.as_ref(), &parsed.response)
