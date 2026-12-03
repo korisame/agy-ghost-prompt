@@ -29,7 +29,12 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::process::Command;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
+
+static UPDATE_CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+const UPDATE_POLL_INTERVAL_SECS: f64 = 21_600.0; // check cache timestamp every 6h; network at most 1x/24h
 
 type CGEventTapProxy = *mut c_void;
 type CGEventRef = *mut c_void;
@@ -667,7 +672,12 @@ struct StatusBarUI {
 }
 
 impl StatusBarUI {
-    fn new(mtm: MainThreadMarker, target: &EventTarget, paused: bool) -> Self {
+    fn new(
+        mtm: MainThreadMarker,
+        target: &EventTarget,
+        paused: bool,
+        update_tag: Option<&str>,
+    ) -> Self {
         let bar = NSStatusBar::systemStatusBar();
         let item = bar.statusItemWithLength(NSVariableStatusItemLength);
         let menu = NSMenu::initWithTitle(mtm.alloc::<NSMenu>(), &NSString::from_str("agy-ghost-prompt"));
@@ -675,11 +685,11 @@ impl StatusBarUI {
         menu.setDelegate(Some(delegate));
         item.setMenu(Some(&menu));
         let ui = Self { item, _menu: menu };
-        ui.update_icon(mtm, paused);
+        ui.update_icon(mtm, paused, update_tag);
         ui
     }
 
-    fn update_icon(&self, mtm: MainThreadMarker, paused: bool) {
+    fn update_icon(&self, mtm: MainThreadMarker, paused: bool, update_tag: Option<&str>) {
         if let Some(btn) = self.item.button(mtm) {
             let sym_name = NSString::from_str("arrow.right.to.line");
             let desc = NSString::from_str("agy-ghost-prompt");
@@ -688,9 +698,21 @@ impl StatusBarUI {
             {
                 img.setTemplate(true);
                 btn.setImage(Some(&img));
-                btn.setTitle(&NSString::from_str(""));
+                if let Some(tag) = update_tag {
+                    btn.setTitle(&NSString::from_str("•"));
+                    let tip = format!("agy-ghost-prompt — Update {} available", tag);
+                    btn.setToolTip(Some(&NSString::from_str(&tip)));
+                } else {
+                    btn.setTitle(&NSString::from_str(""));
+                    btn.setToolTip(Some(&NSString::from_str("agy-ghost-prompt")));
+                }
+            } else if let Some(tag) = update_tag {
+                btn.setTitle(&NSString::from_str("⇥•"));
+                let tip = format!("agy-ghost-prompt — Update {} available", tag);
+                btn.setToolTip(Some(&NSString::from_str(&tip)));
             } else {
                 btn.setTitle(&NSString::from_str("⇥"));
+                btn.setToolTip(Some(&NSString::from_str("agy-ghost-prompt")));
             }
             btn.setAlphaValue(if paused { 0.42 } else { 1.0 });
         }
@@ -755,6 +777,38 @@ fn rebuild_status_menu(mtm: MainThreadMarker, menu: &NSMenu, target: &EventTarge
     let header = format!("agy-ghost-prompt v{}", env!("CARGO_PKG_VERSION"));
     menu.addItem(&make_menu_item(mtm, &header, None, None, false, None));
 
+    if UPDATE_IN_PROGRESS.load(Ordering::SeqCst) {
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&make_menu_item(
+            mtm,
+            "Installing update…",
+            None,
+            None,
+            false,
+            None,
+        ));
+    } else if let Some((tag, url)) = crate::update::cached_available_update() {
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let install_label = format!("Update Available ({}) — Install Now", tag);
+        menu.addItem(&make_menu_item(
+            mtm,
+            &install_label,
+            Some(objc2::sel!(onInstallUpdate:)),
+            Some(target),
+            false,
+            None,
+        ));
+        let notes_label = format!("View {} Release Notes…", tag);
+        menu.addItem(&make_menu_item(
+            mtm,
+            &notes_label,
+            Some(objc2::sel!(onOpenReleaseNotes:)),
+            Some(target),
+            false,
+            Some(&url),
+        ));
+    }
+
     let avg_part = match st.avg_generation_ms() {
         Some(ms) => format!(" · avg {:.1}s", ms as f64 / 1000.0),
         None => String::new(),
@@ -816,6 +870,15 @@ fn rebuild_status_menu(mtm: MainThreadMarker, menu: &NSMenu, target: &EventTarge
         Some(objc2::sel!(onTogglePersonalize:)),
         Some(target),
         cfg.personalize_style,
+        None,
+    ));
+
+    menu.addItem(&make_menu_item(
+        mtm,
+        "Check for Updates Daily",
+        Some(objc2::sel!(onToggleAutoUpdate:)),
+        Some(target),
+        cfg.auto_check_updates,
         None,
     ));
 
@@ -974,6 +1037,64 @@ fn send_macos_notification(title: &str, body: &str) {
         .status();
 }
 
+/// Checks GitHub Releases in a background thread when due (once per 24h) or when triggered manually.
+/// Writes `~/.cache/agy-ghost-prompt/update_check.json` so the existing `kqueue` watcher updates
+/// the Menu Bar dot immediately with zero polling, and notifies at most once per release tag.
+fn trigger_update_check(force: bool, notify_up_to_date: bool) {
+    if !force {
+        let cfg = load_config();
+        if !cfg.auto_check_updates {
+            return;
+        }
+        let cached = crate::update::load_update_state();
+        if !crate::update::should_check_now(&cached, crate::state::now_secs()) {
+            return;
+        }
+    }
+    if UPDATE_CHECK_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        match crate::update::check_latest_release() {
+            Ok(rel) => {
+                let st = crate::update::record_check_result(&rel, crate::state::now_secs());
+                let current = env!("CARGO_PKG_VERSION");
+                if crate::update::is_newer_version(current, &rel.tag_name) {
+                    let should_notify = force
+                        || st.notified_tag.as_deref() != Some(rel.tag_name.as_str());
+                    if should_notify {
+                        crate::update::mark_notified(&rel.tag_name);
+                        send_macos_notification(
+                            "agy-ghost-prompt",
+                            &format!(
+                                "Update {} available — open the menu bar icon to install, or run `agy-ghost-prompt update`.",
+                                rel.tag_name
+                            ),
+                        );
+                    }
+                    daemon_log(&format!(
+                        "update available: {} (current v{})",
+                        rel.tag_name, current
+                    ));
+                } else if notify_up_to_date {
+                    send_macos_notification(
+                        "agy-ghost-prompt",
+                        &format!("You are up to date (v{}).", current),
+                    );
+                }
+            }
+            Err(e) => {
+                daemon_log(&format!("update check failed: {}", e));
+                if notify_up_to_date {
+                    send_macos_notification("agy-ghost-prompt", "Update check failed (offline?)");
+                }
+            }
+        }
+        UPDATE_CHECK_IN_FLIGHT.store(false, Ordering::SeqCst);
+    });
+}
+
 struct ActiveSuggestion {
     pid: i32,
     rect: Rect,
@@ -999,6 +1120,8 @@ struct DaemonState {
     config_mtime: Option<SystemTime>,
     recent_accepted: Vec<String>,
     stats_mtime: Option<SystemTime>,
+    available_update: Option<(String, String)>,
+    update_mtime: Option<SystemTime>,
     ax_observer: Option<OwnedAXObserver>,
     last_ax_rearm_at: Option<Instant>,
     /// Bounded post-delete settle window so Electron/Lexical DOM updates are always caught
@@ -1019,6 +1142,7 @@ struct DaemonState {
     tap_port: CFMachPortRef,
     event_target: Retained<EventTarget>,
     pending_timer: Option<Retained<NSTimer>>,
+    _update_timer: Option<Retained<NSTimer>>,
 }
 
 /// Returns true if the keydown event can delete, cut, or undo text back to an empty composer.
@@ -1073,11 +1197,17 @@ thread_local! {
 }
 
 fn sync_menubar(mtm: MainThreadMarker, st: &mut DaemonState) {
+    let update_tag = st.available_update.as_ref().map(|(t, _)| t.as_str());
     if st.user_config.show_menubar {
         if let Some(ref sb) = st.status_bar {
-            sb.update_icon(mtm, st.user_config.paused);
+            sb.update_icon(mtm, st.user_config.paused, update_tag);
         } else {
-            st.status_bar = Some(StatusBarUI::new(mtm, &st.event_target, st.user_config.paused));
+            st.status_bar = Some(StatusBarUI::new(
+                mtm,
+                &st.event_target,
+                st.user_config.paused,
+                update_tag,
+            ));
         }
     } else if st.status_bar.is_some() {
         st.status_bar = None;
@@ -1418,6 +1548,15 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         if st.stats_mtime != stats_mtime {
             st.recent_accepted = stats::recent_accepted_prompts();
             st.stats_mtime = stats_mtime;
+        }
+
+        // Reload cached update availability when update_check.json changes (via kqueue)
+        let up = crate::update::update_check_path();
+        let update_mtime = fs::metadata(&up).ok().and_then(|m| m.modified().ok());
+        if st.update_mtime != update_mtime {
+            st.available_update = crate::update::cached_available_update();
+            st.update_mtime = update_mtime;
+            sync_menubar(mtm, st);
         }
 
         if st.user_config.paused {
@@ -1838,7 +1977,16 @@ define_class!(
             });
             daemon_log("wake detected; re-enabled event tap, reset AXObserver, scheduling worker pre-warm");
             crate::worker::request_wake_recycle();
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(8));
+                trigger_update_check(false, false);
+            });
             schedule_refresh(0.45);
+        }
+
+        #[unsafe(method(onDailyUpdateTimer:))]
+        fn on_daily_update_timer(&self, _timer: &NSTimer) {
+            trigger_update_check(false, false);
         }
 
         #[unsafe(method(onTogglePause:))]
@@ -1869,6 +2017,48 @@ define_class!(
         fn on_toggle_personalize(&self, _sender: &NSMenuItem) {
             let mtm = MainThreadMarker::from(self);
             update_config_live(mtm, |cfg| cfg.personalize_style = !cfg.personalize_style);
+        }
+
+        #[unsafe(method(onToggleAutoUpdate:))]
+        fn on_toggle_auto_update(&self, _sender: &NSMenuItem) {
+            let mtm = MainThreadMarker::from(self);
+            update_config_live(mtm, |cfg| {
+                cfg.auto_check_updates = !cfg.auto_check_updates;
+            });
+            if load_config().auto_check_updates {
+                trigger_update_check(false, false);
+            }
+        }
+
+        #[unsafe(method(onInstallUpdate:))]
+        fn on_install_update(&self, _sender: &NSMenuItem) {
+            if UPDATE_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            match crate::update::spawn_detached_self_update() {
+                Ok(()) => {
+                    daemon_log("1-click update launched from menu bar");
+                    send_macos_notification(
+                        "agy-ghost-prompt",
+                        "Installing update in the background…",
+                    );
+                }
+                Err(e) => {
+                    UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                    daemon_log(&format!("failed to launch 1-click update: {}", e));
+                    send_macos_notification(
+                        "agy-ghost-prompt",
+                        "Could not start updater — run `agy-ghost-prompt update` in Terminal.",
+                    );
+                }
+            }
+        }
+
+        #[unsafe(method(onOpenReleaseNotes:))]
+        fn on_open_release_notes(&self, sender: &NSMenuItem) {
+            if let Some(url) = represented_string(sender) {
+                let _ = Command::new("/usr/bin/open").arg(&url).spawn();
+            }
         }
 
         #[unsafe(method(onSelectModel:))]
@@ -1913,30 +2103,7 @@ define_class!(
 
         #[unsafe(method(onCheckUpdates:))]
         fn on_check_updates(&self, _sender: &NSMenuItem) {
-            std::thread::spawn(|| match crate::update::check_latest_release() {
-                Ok(rel) => {
-                    let current = env!("CARGO_PKG_VERSION");
-                    if crate::update::is_newer_version(current, &rel.tag_name) {
-                        send_macos_notification(
-                            "agy-ghost-prompt",
-                            &format!(
-                                "Update {} available (run `agy-ghost-prompt update`)",
-                                rel.tag_name
-                            ),
-                        );
-                        let _ = Command::new("/usr/bin/open").arg(&rel.html_url).spawn();
-                    } else {
-                        send_macos_notification(
-                            "agy-ghost-prompt",
-                            &format!("You are up to date (v{}).", current),
-                        );
-                    }
-                }
-                Err(e) => {
-                    daemon_log(&format!("update check failed: {}", e));
-                    send_macos_notification("agy-ghost-prompt", "Update check failed (offline?)");
-                }
-            });
+            trigger_update_check(true, true);
         }
 
         #[unsafe(method(onHideMenuBar:))]
@@ -2062,10 +2229,28 @@ pub fn run_daemon() {
     let initial_stats_mtime = fs::metadata(stats::stats_path())
         .ok()
         .and_then(|m| m.modified().ok());
+    let initial_available_update = crate::update::cached_available_update();
+    let initial_update_mtime = fs::metadata(crate::update::update_check_path())
+        .ok()
+        .and_then(|m| m.modified().ok());
     let initial_status_bar = if initial_cfg.show_menubar {
-        Some(StatusBarUI::new(mtm, &target, initial_cfg.paused))
+        Some(StatusBarUI::new(
+            mtm,
+            &target,
+            initial_cfg.paused,
+            initial_available_update.as_ref().map(|(t, _)| t.as_str()),
+        ))
     } else {
         None
+    };
+    let update_timer = unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+            UPDATE_POLL_INTERVAL_SECS,
+            &target,
+            objc2::sel!(onDailyUpdateTimer:),
+            None,
+            true,
+        )
     };
     let initial_observer = ax::any_antigravity_pid().and_then(|pid| {
         let obs = ax::attach_ax_observer(pid, ax_observer_callback);
@@ -2085,6 +2270,8 @@ pub fn run_daemon() {
             config_mtime: initial_cfg_mtime,
             recent_accepted: initial_recent_accepted,
             stats_mtime: initial_stats_mtime,
+            available_update: initial_available_update,
+            update_mtime: initial_update_mtime,
             ax_observer: initial_observer,
             last_ax_rearm_at: None,
             delete_recheck_deadline: None,
@@ -2099,11 +2286,18 @@ pub fn run_daemon() {
             tap_port: tap,
             event_target: target,
             pending_timer: None,
+            _update_timer: Some(update_timer),
         });
     });
 
     start_kqueue_watcher(main_rl, wakeup_src);
     crate::worker::start_worker_thread();
+
+    // Deferred quiet daily update check (20s after boot so login stays instant)
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(20));
+        trigger_update_check(false, false);
+    });
 
     daemon_log(&format!(
         "daemon started v{} [event-driven AXObserver+kqueue] (pid={}, dark_mode={})",

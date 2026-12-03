@@ -29,7 +29,7 @@ Codex and Claude desktop apps predict your next prompt in grey ghost text inside
 - **Fish-shell inline typing completion**: start typing a prefix of any of the current chat's suggestions (1+ characters) or your recent accepted prompts (3+ characters) and the remaining suffix stays ghosted right after your cursor; hit `Tab` (or `Option+Tab`) to finish the line without re-inserting what you already typed.
 - **Workspace and Git pulse (lock-free)**: attaches a compact snapshot of your active Git repo (branch, commits ahead/behind, dirty filenames via `git --no-optional-locks`) plus any unresolved command failure from the latest turn so suggestions reference exact modified files and real errors instead of generic placeholders.
 - **Zero-polling, 0.0% idle CPU**: driven entirely by native macOS `AXObserver` (`AXFocusedUIElementChanged`, `AXTitleChanged`, `AXValueChanged`, `AXWindowMoved`, `AXWindowResized`), `NSWorkspace` activation/Space/wake notifications, and a kernel `kqueue` directory watcher.
-- **Native macOS UI**: click-through Cocoa `NSPanel` with a 120ms fade-in, transparent inline suffix alignment via macOS Accessibility caret bounds, multi-monitor and HiDPI coordinate mapping, automatic Light/Dark mode sync, and an optional monochrome **Menu Bar icon** (pause/resume, live feature/model/theme/accept-key switchers, local stats, and update checker).
+- **Native macOS UI**: click-through Cocoa `NSPanel` with a 120ms fade-in, transparent inline suffix alignment via macOS Accessibility caret bounds, multi-monitor and HiDPI coordinate mapping, automatic Light/Dark mode sync, and a monochrome **Menu Bar icon** with a quiet daily release check (`•` update dot + one-click **Install Now** upgrade for both Homebrew and standalone installs, plus live feature/model/theme/accept-key switchers and local stats).
 - **Fast (~1.5–2s) and sleep/wake resilient**: keeps a warm `agy --input-format stream-json` process (default `gemini-4-hydrogen-low`) behind a local Unix socket with per-request `req_id` correlation, 60-minute warm retention, and proactive background pre-warming on macOS wake.
 - **Clipboard-free insertion**: uses `CGEventKeyboardSetUnicodeString` to insert text directly into Electron/React without touching your clipboard or clipboard history.
 - **Instant language switching and local style matching**: anchors on your latest user message so switching languages (e.g. English/Italian) flips on turn 1, and optionally uses your last few locally accepted prompts to match your phrasing brevity (100% local, zero cloud telemetry).
@@ -86,10 +86,10 @@ agy-ghost-prompt install
 ```
 
 ### Option B: One-command install (Prebuilt macOS Universal Binary — no Rust needed)
-Downloads the signed-ready universal binary (`arm64` + `x86_64`) from [Release `v0.4.0`](https://github.com/korisame/agy-ghost-prompt/releases/tag/v0.4.0) and runs `install`:
+Downloads the signed-ready universal binary (`arm64` + `x86_64`) from [Release `v0.4.1`](https://github.com/korisame/agy-ghost-prompt/releases/tag/v0.4.1) and runs `install`:
 
 ```bash
-curl -fsSL https://github.com/korisame/agy-ghost-prompt/releases/download/v0.4.0/agy-ghost-prompt-v0.4.0-macos-universal.tar.gz \
+curl -fsSL https://github.com/korisame/agy-ghost-prompt/releases/download/v0.4.1/agy-ghost-prompt-v0.4.1-macos-universal.tar.gz \
   | tar -xz -C /tmp agy-ghost-prompt && /tmp/agy-ghost-prompt install && rm -f /tmp/agy-ghost-prompt
 ```
 
@@ -149,6 +149,7 @@ Zero config is required. Customize via the Menu Bar icon or `~/.config/agy-ghost
   "inline_completion": true,
   "workspace_context": true,
   "show_menubar": true,
+  "auto_check_updates": true,
   "personalize_style": true,
   "paused": false,
   "disabled_projects": ["private-repo", "~/work/sensitive"]
@@ -166,6 +167,7 @@ Zero config is required. Customize via the Menu Bar icon or `~/.config/agy-ghost
 | `inline_completion` | `true` | Keep Fish-shell style inline suffix completion active while typing a matching prefix. |
 | `workspace_context` | `true` | Attach a compact lock-free Git repo + last failed command pulse to prompt generation. |
 | `show_menubar` | `true` | Show the minimal monochrome `⇥` Menu Bar icon (set `false` to hide completely). |
+| `auto_check_updates` | `true` | Quietly check GitHub Releases once every 24h, show a `•` dot on the Menu Bar icon, and offer 1-click **Install Now**. |
 | `personalize_style` | `true` | Use your last few locally accepted prompts to match your phrasing brevity/tone (100% local). |
 | `paused` | `false` | Pause ghost suggestion generation and overlay display. |
 | `disabled_projects` | `[]` | List of project IDs, folder names, or workspace paths (supports `~/`) where ghost suggestions are completely skipped. |

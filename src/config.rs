@@ -68,6 +68,8 @@ pub struct UserConfig {
     pub workspace_context: bool,
     /// Show minimal macOS Menu Bar status icon (zero Dock icon, 0.0% idle CPU)
     pub show_menubar: bool,
+    /// Quietly check GitHub Releases once every 24 hours and show a Menu Bar badge when an update is ready
+    pub auto_check_updates: bool,
     /// Use your last few locally accepted prompts to match phrasing/brevity style
     pub personalize_style: bool,
     /// Temporarily pause ghost suggestions (toggleable from Menu Bar or config.json)
@@ -89,6 +91,7 @@ impl Default for UserConfig {
             inline_completion: true,
             workspace_context: true,
             show_menubar: true,
+            auto_check_updates: true,
             personalize_style: true,
             paused: false,
             disabled_projects: Vec::new(),

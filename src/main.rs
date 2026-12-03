@@ -37,7 +37,7 @@ fn run_status() {
     println!("AXIsProcessTrusted: {}", ax::is_trusted());
     println!("Config file: {}", config::config_path().display());
     println!(
-        "Config: model={} theme={} accept_key={} accept_and_send={} inline={} workspace={} menubar={} paused={} max_chars={} disabled_projects={:?}",
+        "Config: model={} theme={} accept_key={} accept_and_send={} inline={} workspace={} menubar={} auto_update={} paused={} max_chars={} disabled_projects={:?}",
         cfg.model,
         cfg.theme,
         cfg.accept_key,
@@ -45,6 +45,7 @@ fn run_status() {
         cfg.inline_completion,
         cfg.workspace_context,
         cfg.show_menubar,
+        cfg.auto_check_updates,
         cfg.paused,
         cfg.max_chars,
         cfg.disabled_projects
@@ -84,6 +85,12 @@ fn run_status() {
             state::now_secs().saturating_sub(latest.updated_at)
         );
     }
+    if let Some((tag, url)) = update::cached_available_update() {
+        println!(
+            "Update available: {} ({}) — run `agy-ghost-prompt update`",
+            tag, url
+        );
+    }
 }
 
 fn main() {
@@ -117,7 +124,8 @@ fn main() {
         }
         "update" => {
             let check_only = args.iter().any(|a| a == "--check");
-            if let Err(e) = update::run_update(check_only) {
+            let notify = args.iter().any(|a| a == "--notify");
+            if let Err(e) = update::run_update(check_only, notify) {
                 eprintln!("update failed: {}", e);
                 std::process::exit(1);
             }
