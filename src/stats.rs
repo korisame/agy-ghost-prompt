@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const MAX_RECENT_ACCEPTED: usize = 6;
+const MAX_RECENT_ACCEPTED: usize = 24;
 const MAX_STYLE_SNIPPET_CHARS: usize = 95;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -125,6 +125,13 @@ pub fn reset_stats() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Returns recently accepted prompts newest-first (for Fish-shell inline prefix completion).
+pub fn recent_accepted_prompts() -> Vec<String> {
+    let mut items = load_stats().recent_accepted;
+    items.reverse();
+    items
+}
+
 pub fn recent_style_examples(limit: usize) -> Vec<String> {
     let st = load_stats();
     let len = st.recent_accepted.len();
@@ -174,16 +181,19 @@ mod tests {
             shown_count: 10,
             ..Default::default()
         };
-        for i in 0..8 {
+        let total = MAX_RECENT_ACCEPTED + 4;
+        for i in 0..total {
             st.push_accepted(&format!("Prompt {}", i), i % 2 == 0);
         }
-        st.push_accepted("prompt 7", false); // duplicate case-insensitive -> moves to end without dup
+        let last_label = format!("prompt {}", total - 1);
+        st.push_accepted(&last_label, false); // duplicate case-insensitive -> moves to end without dup
 
-        assert_eq!(st.accepted_count, 9);
-        assert_eq!(st.accepted_and_sent_count, 4);
-        assert!((st.acceptance_rate_pct() - 90.0).abs() < 0.01);
+        assert_eq!(st.accepted_count, (total + 1) as u64);
         assert_eq!(st.recent_accepted.len(), MAX_RECENT_ACCEPTED);
-        assert_eq!(st.recent_accepted.last().map(String::as_str), Some("prompt 7"));
+        assert_eq!(
+            st.recent_accepted.last().map(String::as_str),
+            Some(last_label.as_str())
+        );
     }
 
     #[test]

@@ -399,8 +399,28 @@ fn process_job(warm: &mut Option<WarmAgy>, job: &WorkerJob) {
     } else {
         Vec::new()
     };
+    let workspace_pulse = if cfg.workspace_context {
+        let uris = meta
+            .as_ref()
+            .map(|m| m.workspace_uris.as_str())
+            .unwrap_or("");
+        crate::workspace::build_workspace_pulse(
+            &job.workspace_paths,
+            &job.cwd,
+            uris,
+            &job.transcript_path,
+        )
+    } else {
+        None
+    };
     let req_id = next_request_id(&job.conversation_id);
-    let prompt = build_prompt(&snap, true, &style_examples, &req_id);
+    let prompt = build_prompt(
+        &snap,
+        true,
+        &style_examples,
+        workspace_pulse.as_deref(),
+        &req_id,
+    );
     let now = now_secs();
     let started = Instant::now();
 
@@ -553,7 +573,9 @@ pub fn start_worker_thread() {
 mod tests {
     use super::*;
 
-    fn cloexec_pipe() -> (RawFd, RawFd) {
+    static PIPE_SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn cloexec_pipe_locked() -> (RawFd, RawFd) {
         let mut fds = [0 as libc::c_int; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         unsafe {
@@ -565,7 +587,8 @@ mod tests {
 
     #[test]
     fn read_line_with_timeout_handles_buffered_lines_timeout_and_eof() {
-        let (rfd, wfd) = cloexec_pipe();
+        let _guard = PIPE_SPAWN_LOCK.lock().unwrap();
+        let (rfd, wfd) = cloexec_pipe_locked();
 
         let payload = b"first line\nsecond line\n";
         let written = unsafe {
@@ -598,7 +621,8 @@ mod tests {
 
     #[test]
     fn detects_pending_pipe_activity_before_ask() {
-        let (rfd, wfd) = cloexec_pipe();
+        let _guard = PIPE_SPAWN_LOCK.lock().unwrap();
+        let (rfd, wfd) = cloexec_pipe_locked();
 
         let mut buf = Vec::new();
         assert!(!has_pending_pipe_activity(rfd, &buf));
@@ -626,6 +650,7 @@ mod tests {
     }
 
     fn spawn_fake_warm_worker(shell_script: &str) -> WarmAgy {
+        let _guard = PIPE_SPAWN_LOCK.lock().unwrap();
         let mut child = Command::new("/bin/sh")
             .args(["-c", shell_script])
             .stdin(Stdio::piped())

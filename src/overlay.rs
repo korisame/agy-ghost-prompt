@@ -77,7 +77,93 @@ const KEYCODE_K: i64 = 40;
 const NARROW_COMPOSER_WIDTH: f64 = 400.0;
 const FADE_IN_SECS: f64 = 0.12;
 const DELETE_RECHECK_WINDOW_MS: u64 = 800;
+const TYPING_RECHECK_WINDOW_MS: u64 = 450;
 const TAB_INSERT_SUPPRESS_MS: u64 = 350;
+const MIN_HISTORY_PREFIX_CHARS: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixMatch {
+    pub full_text: String,
+    pub suffix: String,
+    pub from_history: bool,
+}
+
+/// Unicode-safe, case-insensitive prefix matcher returning the exact remaining suffix of `candidate`
+/// after `typed`. Returns `None` if `typed` is empty, whitespace-only, multi-line, doesn't match,
+/// or already equals the entire candidate.
+pub fn strip_prefix_case_insensitive(candidate: &str, typed: &str) -> Option<String> {
+    if typed.is_empty() || typed.trim().is_empty() || typed.contains('\n') {
+        return None;
+    }
+    let typed_chars = typed.chars().count();
+    let cand_prefix: String = candidate.chars().take(typed_chars).collect();
+    if cand_prefix.chars().count() < typed_chars {
+        return None;
+    }
+    if cand_prefix.to_lowercase() != typed.to_lowercase() {
+        return None;
+    }
+    let byte_offset = candidate.char_indices().nth(typed_chars)?.0;
+    let suffix = &candidate[byte_offset..];
+    if suffix.is_empty() {
+        None
+    } else {
+        Some(suffix.to_string())
+    }
+}
+
+/// Fish-shell style inline prefix completion across current chat's ranked suggestions (1+ chars)
+/// and recently accepted prompts (3+ chars), deduplicated and capped at 3 matches.
+pub fn match_prefix_candidates(
+    typed: &str,
+    chat_suggestions: &[String],
+    recent_accepted: &[String],
+) -> Vec<PrefixMatch> {
+    if typed.is_empty() || typed.trim().is_empty() || typed.contains('\n') {
+        return Vec::new();
+    }
+    let mut out: Vec<PrefixMatch> = Vec::new();
+
+    for cand in chat_suggestions {
+        if let Some(suffix) = strip_prefix_case_insensitive(cand, typed) {
+            if !out
+                .iter()
+                .any(|m| m.full_text.eq_ignore_ascii_case(cand))
+            {
+                out.push(PrefixMatch {
+                    full_text: cand.clone(),
+                    suffix,
+                    from_history: false,
+                });
+                if out.len() >= 3 {
+                    return out;
+                }
+            }
+        }
+    }
+
+    if typed.chars().count() >= MIN_HISTORY_PREFIX_CHARS {
+        for hist in recent_accepted {
+            if let Some(suffix) = strip_prefix_case_insensitive(hist, typed) {
+                if !out
+                    .iter()
+                    .any(|m| m.full_text.eq_ignore_ascii_case(hist))
+                {
+                    out.push(PrefixMatch {
+                        full_text: hist.clone(),
+                        suffix,
+                        from_history: true,
+                    });
+                    if out.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
 
 const MODEL_PRESETS: &[&str] = &[
     "gemini-4-hydrogen-low",
@@ -213,12 +299,14 @@ struct OverlayUI {
     panel: Retained<NSPanel>,
     container: Retained<NSBox>,
     label: Retained<NSTextField>,
+    measure_label: Retained<NSTextField>,
     badge_box: Retained<NSBox>,
     badge_label: Retained<NSTextField>,
     visible: bool,
     last_text: String,
     last_badge: String,
     last_rect: Option<Rect>,
+    last_inline_mode: bool,
     dark_mode: bool,
 }
 
@@ -260,6 +348,13 @@ impl OverlayUI {
         label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         label.setFont(Some(&NSFont::systemFontOfSize(15.0)));
 
+        let measure_label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        measure_label.setBezeled(false);
+        measure_label.setDrawsBackground(false);
+        measure_label.setEditable(false);
+        measure_label.setMaximumNumberOfLines(1);
+        measure_label.setFont(Some(&NSFont::systemFontOfSize(15.0)));
+
         let badge_box = NSBox::initWithFrame(
             mtm.alloc::<NSBox>(),
             NSRect::new(NSPoint::new(430.0, 10.0), NSSize::new(52.0, 20.0)),
@@ -291,16 +386,43 @@ impl OverlayUI {
             panel,
             container,
             label,
+            measure_label,
             badge_box,
             badge_label,
             visible: false,
             last_text: String::new(),
             last_badge: "⇥ Tab".to_string(),
             last_rect: None,
+            last_inline_mode: false,
             dark_mode: !dark,
         };
         ui.apply_theme(dark);
         ui
+    }
+
+    fn apply_container_fill(&self, inline_mode: bool) {
+        if inline_mode {
+            // Transparent container in inline mode so the user's typed text and caret are untouched
+            self.container.setFillColor(&NSColor::clearColor());
+        } else if self.dark_mode {
+            // Exact sampled RGB(21,21,26) = #15151a match to Antigravity's dark composer fill
+            self.container
+                .setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.0824, 0.0824, 0.1020, 1.0,
+                ));
+        } else {
+            self.container
+                .setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.985, 0.985, 0.99, 1.0,
+                ));
+        }
+    }
+
+    fn measure_text_width(&self, text: &str) -> f64 {
+        self.measure_label
+            .setStringValue(&NSString::from_str(text));
+        // NSTextField::fittingSize includes ~4pt horizontal cell padding
+        (self.measure_label.fittingSize().width - 4.0).max(0.0)
     }
 
     fn apply_theme(&mut self, dark: bool) {
@@ -308,12 +430,8 @@ impl OverlayUI {
             return;
         }
         self.dark_mode = dark;
+        self.apply_container_fill(self.last_inline_mode);
         if dark {
-            // Exact sampled RGB(21,21,26) = #15151a match to Antigravity's dark composer fill
-            self.container
-                .setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
-                    0.0824, 0.0824, 0.1020, 1.0,
-                ));
             self.label
                 .setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
                     0.55, 0.56, 0.60, 0.92,
@@ -331,10 +449,6 @@ impl OverlayUI {
                     0.66, 0.68, 0.73, 0.92,
                 )));
         } else {
-            self.container
-                .setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
-                    0.985, 0.985, 0.99, 1.0,
-                ));
             self.label
                 .setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
                     0.42, 0.45, 0.50, 0.90,
@@ -378,6 +492,7 @@ impl OverlayUI {
         (resolved_primary_h, bounds)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show(
         &mut self,
         mtm: MainThreadMarker,
@@ -386,27 +501,58 @@ impl OverlayUI {
         accept_key: AcceptKey,
         idx: usize,
         total: usize,
-    ) {
+        inline_start_x: Option<f64>,
+        animate: bool,
+    ) -> bool {
         self.apply_theme(detect_dark_mode(mtm));
 
         let (primary_h, screen_bounds) = Self::screen_metrics(mtm);
         let appkit_frame = ax_rect_to_appkit_frame(rect, primary_h, &screen_bounds);
-        let overlay_x = appkit_frame.x;
-        let overlay_y = appkit_frame.y;
-        let overlay_w = appkit_frame.w;
-        let overlay_h = appkit_frame.h;
+        let (badge_text, badge_w) = format_badge(accept_key, idx, total, appkit_frame.w);
 
-        let (badge_text, badge_w) = format_badge(accept_key, idx, total, overlay_w);
+        let inline_mode = inline_start_x.is_some();
+        let (target_frame, label_x) = if let Some(caret_x) = inline_start_x {
+            // Offset -2pt so NSTextField's built-in 2pt lineFragmentPadding sits flush with caret
+            let panel_x = (caret_x - 2.0).max(appkit_frame.x);
+            let panel_w = (appkit_frame.x + appkit_frame.w) - panel_x;
+            if panel_w < badge_w + 28.0 {
+                self.hide();
+                return false;
+            }
+            (
+                Rect {
+                    x: panel_x,
+                    y: appkit_frame.y,
+                    w: panel_w,
+                    h: appkit_frame.h,
+                },
+                0.0,
+            )
+        } else {
+            (appkit_frame, 8.0)
+        };
+
+        let overlay_x = target_frame.x;
+        let overlay_y = target_frame.y;
+        let overlay_w = target_frame.w;
+        let overlay_h = target_frame.h;
+
+        let mode_changed = self.last_inline_mode != inline_mode;
+        if mode_changed {
+            self.last_inline_mode = inline_mode;
+            self.apply_container_fill(inline_mode);
+        }
 
         let badge_changed = self.last_badge != badge_text;
-        let needs_layout = badge_changed
+        let needs_layout = mode_changed
+            || badge_changed
             || self
                 .last_rect
                 .map(|r| {
-                    (r.x - appkit_frame.x).abs() > 0.5
-                        || (r.y - appkit_frame.y).abs() > 0.5
-                        || (r.w - appkit_frame.w).abs() > 0.5
-                        || (r.h - appkit_frame.h).abs() > 0.5
+                    (r.x - target_frame.x).abs() > 0.5
+                        || (r.y - target_frame.y).abs() > 0.5
+                        || (r.w - target_frame.w).abs() > 0.5
+                        || (r.h - target_frame.h).abs() > 0.5
                 })
                 .unwrap_or(true);
 
@@ -426,7 +572,7 @@ impl OverlayUI {
             self.container.setFrame(bounds);
 
             let badge_h = 20.0;
-            let badge_x = (overlay_w - badge_w - 6.0).max(60.0);
+            let badge_x = (overlay_w - badge_w - 6.0).max(20.0);
             let badge_y = (overlay_h - badge_h) / 2.0;
             self.badge_box.setFrame(NSRect::new(
                 NSPoint::new(badge_x, badge_y),
@@ -437,14 +583,14 @@ impl OverlayUI {
                 NSSize::new(badge_w, 16.0),
             ));
 
-            let label_w = (badge_x - 16.0).max(40.0);
+            let label_w = (badge_x - label_x - 8.0).max(20.0);
             let label_h = 22.0;
             let label_y = (overlay_h - label_h) / 2.0 - 1.0;
             self.label.setFrame(NSRect::new(
-                NSPoint::new(8.0, label_y),
+                NSPoint::new(label_x, label_y),
                 NSSize::new(label_w, label_h),
             ));
-            self.last_rect = Some(appkit_frame);
+            self.last_rect = Some(target_frame);
         }
 
         if self.last_text != text {
@@ -453,27 +599,40 @@ impl OverlayUI {
         }
 
         if !self.visible {
-            // Synchronously reset animator target to 0.0 so rapid hide->show cycles can never
-            // stall with an invisible alpha=0 panel while CoreAnimation thinks target is already 1.0.
-            NSAnimationContext::beginGrouping();
-            NSAnimationContext::currentContext().setDuration(0.0);
-            unsafe {
-                let anim: *mut AnyObject = msg_send![&*self.panel, animator];
-                let _: () = msg_send![anim, setAlphaValue: 0.0_f64];
+            if animate {
+                // Synchronously reset animator target to 0.0 so rapid hide->show cycles can never
+                // stall with an invisible alpha=0 panel while CoreAnimation thinks target is already 1.0.
+                NSAnimationContext::beginGrouping();
+                NSAnimationContext::currentContext().setDuration(0.0);
+                unsafe {
+                    let anim: *mut AnyObject = msg_send![&*self.panel, animator];
+                    let _: () = msg_send![anim, setAlphaValue: 0.0_f64];
+                }
+                NSAnimationContext::endGrouping();
+                self.panel.setAlphaValue(0.0);
+                self.panel.orderFrontRegardless();
+                NSAnimationContext::beginGrouping();
+                NSAnimationContext::currentContext().setDuration(FADE_IN_SECS);
+                unsafe {
+                    let anim: *mut AnyObject = msg_send![&*self.panel, animator];
+                    let _: () = msg_send![anim, setAlphaValue: 1.0_f64];
+                }
+                NSAnimationContext::endGrouping();
+            } else {
+                NSAnimationContext::beginGrouping();
+                NSAnimationContext::currentContext().setDuration(0.0);
+                unsafe {
+                    let anim: *mut AnyObject = msg_send![&*self.panel, animator];
+                    let _: () = msg_send![anim, setAlphaValue: 1.0_f64];
+                }
+                NSAnimationContext::endGrouping();
+                self.panel.setAlphaValue(1.0);
+                self.panel.orderFrontRegardless();
             }
-            NSAnimationContext::endGrouping();
-            self.panel.setAlphaValue(0.0);
-            self.panel.orderFrontRegardless();
-            NSAnimationContext::beginGrouping();
-            NSAnimationContext::currentContext().setDuration(FADE_IN_SECS);
-            unsafe {
-                let anim: *mut AnyObject = msg_send![&*self.panel, animator];
-                let _: () = msg_send![anim, setAlphaValue: 1.0_f64];
-            }
-            NSAnimationContext::endGrouping();
             self.visible = true;
             daemon_log(&format!(
-                "overlay shown [{}/{}] at ({:.0},{:.0},{:.0}x{:.0}): {:?}",
+                "overlay shown{} [{}/{}] at ({:.0},{:.0},{:.0}x{:.0}): {:?}",
+                if inline_mode { " [inline]" } else { "" },
                 idx + 1,
                 total,
                 overlay_x,
@@ -483,6 +642,7 @@ impl OverlayUI {
                 text
             ));
         }
+        true
     }
 
     fn hide(&mut self) {
@@ -629,6 +789,24 @@ fn rebuild_status_menu(mtm: MainThreadMarker, menu: &NSMenu, target: &EventTarge
         Some(objc2::sel!(onToggleAcceptAndSend:)),
         Some(target),
         cfg.accept_and_send,
+        None,
+    ));
+
+    menu.addItem(&make_menu_item(
+        mtm,
+        "Inline Typing Completion",
+        Some(objc2::sel!(onToggleInlineCompletion:)),
+        Some(target),
+        cfg.inline_completion,
+        None,
+    ));
+
+    menu.addItem(&make_menu_item(
+        mtm,
+        "Workspace & Git Context",
+        Some(objc2::sel!(onToggleWorkspaceContext:)),
+        Some(target),
+        cfg.workspace_context,
         None,
     ));
 
@@ -799,7 +977,14 @@ fn send_macos_notification(title: &str, body: &str) {
 struct ActiveSuggestion {
     pid: i32,
     rect: Rect,
+    /// Full prompt strings (for stats recording & history)
     suggestions: Vec<String>,
+    /// Displayed & inserted strings (full text in empty mode; remaining suffix in inline mode)
+    insert_texts: Vec<String>,
+    /// Exact screen X pixel where inline suffix starts (`None` = full empty-composer overlay)
+    inline_start_x: Option<f64>,
+    /// Exact typed prefix when in inline mode (used if user presses Esc)
+    typed_prefix: String,
     selected_idx: usize,
     key: (u64, String),
     is_test: bool,
@@ -812,13 +997,20 @@ struct DaemonState {
     state_mtime: Option<SystemTime>,
     user_config: UserConfig,
     config_mtime: Option<SystemTime>,
+    recent_accepted: Vec<String>,
+    stats_mtime: Option<SystemTime>,
     ax_observer: Option<OwnedAXObserver>,
     last_ax_rearm_at: Option<Instant>,
     /// Bounded post-delete settle window so Electron/Lexical DOM updates are always caught
     /// when text is deleted back to empty (zero polling outside this 800ms window).
     delete_recheck_deadline: Option<Instant>,
+    /// Bounded post-typing settle window (450ms) so Fish-shell inline completion updates
+    /// cleanly on every keystroke even if Chromium drops an AXValueChanged notification.
+    typing_recheck_deadline: Option<Instant>,
     /// Short cooldown while plain Tab Unicode chunks are being injected into the composer.
     suppress_until: Option<Instant>,
+    /// If the user hits Esc during inline mode, stay hidden for that exact typed text until changed.
+    inline_dismissed_text: Option<String>,
     last_window_title: String,
     dismissed: HashSet<(u64, String)>,
     shown_batches: HashSet<(u64, String)>,
@@ -975,7 +1167,8 @@ extern "C" fn event_tap_callback(
         != 0;
 
     let mut swallow = false;
-    let mut to_insert: Option<(i32, String, bool, bool)> = None;
+    // (pid, insert_text, full_prompt_for_stats, and_send, record_stat)
+    let mut to_insert: Option<(i32, String, String, bool, bool)> = None;
     let mut recheck_delay: Option<f64> = None;
     let mut stat_cycled = false;
     let mut stat_dismissed = false;
@@ -994,13 +1187,24 @@ extern "C" fn event_tap_callback(
                         st.dismissed.insert((entry.updated_at, entry.text.clone()));
                     }
                     st.delete_recheck_deadline = None;
+                    st.typing_recheck_deadline = None;
+                    st.inline_dismissed_text = None;
                 } else if is_delete_or_undo_key(keycode, flags) {
                     // Chromium/Lexical often updates its AX placeholder asynchronously after
                     // Backspace/Delete/Cmd+X/Cmd+Z: arm an 800ms settle window (zero idle polling).
                     st.suppress_until = None;
+                    st.inline_dismissed_text = None;
                     st.delete_recheck_deadline =
                         Some(Instant::now() + Duration::from_millis(DELETE_RECHECK_WINDOW_MS));
-                    recheck_delay = Some(0.06);
+                    recheck_delay = Some(0.055);
+                } else if st.user_config.inline_completion
+                    && (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL)) == 0
+                    && !matches!(keycode, KEYCODE_ESCAPE | KEYCODE_TAB)
+                {
+                    st.inline_dismissed_text = None;
+                    st.typing_recheck_deadline =
+                        Some(Instant::now() + Duration::from_millis(TYPING_RECHECK_WINDOW_MS));
+                    recheck_delay = Some(0.045);
                 }
             }
             return;
@@ -1009,6 +1213,7 @@ extern "C" fn event_tap_callback(
         let Some(active) = st.active.as_mut() else {
             return;
         };
+        let inline_mode = active.inline_start_x.is_some();
 
         // Cycle suggestions: Shift+Tab or Down Arrow -> next; Up Arrow -> previous
         let cycle_delta: Option<isize> = if active.suggestions.len() > 1 {
@@ -1031,11 +1236,13 @@ extern "C" fn event_tap_callback(
                 (active.selected_idx + len - 1) % len
             };
             let idx = active.selected_idx;
-            let text = active.suggestions[idx].clone();
+            let text = active.insert_texts[idx].clone();
             let rect = active.rect;
+            let inline_x = active.inline_start_x;
             let accept_key = st.user_config.parsed_accept_key();
             if let Some(mtm) = MainThreadMarker::new() {
-                st.ui.show(mtm, rect, &text, accept_key, idx, len);
+                st.ui
+                    .show(mtm, rect, &text, accept_key, idx, len, inline_x, false);
             }
             daemon_log(&format!("cycled [{}/{}]: {:?}", idx + 1, len, text));
             stat_cycled = !active.is_test;
@@ -1048,46 +1255,85 @@ extern "C" fn event_tap_callback(
         // Option+Tab -> Accept & Send immediately (when enabled)
         if st.user_config.accept_and_send && keycode == KEYCODE_TAB && option_only {
             let pid = active.pid;
-            let text = active.suggestions[active.selected_idx].clone();
+            let insert_text = active.insert_texts[active.selected_idx].clone();
+            let full_text = active.suggestions[active.selected_idx].clone();
             let key = active.key.clone();
             let record_stat = !active.is_test && st.accepted_batches.insert(key.clone());
-            st.dismissed.insert(key);
+            if !inline_mode {
+                st.dismissed.insert(key);
+            }
             st.delete_recheck_deadline = None;
+            st.typing_recheck_deadline = None;
+            st.inline_dismissed_text = None;
             st.active = None;
             st.ui.hide();
             swallow = true;
-            to_insert = Some((pid, text, true, record_stat));
+            to_insert = Some((pid, insert_text, full_text, true, record_stat));
         } else if accept_key.matches_keycode(keycode) && !has_mods {
             // Plain Tab (insert-only): do NOT permanently dismiss, so deleting the inserted text
             // back to empty brings the ghost prompt right back (matching Codex behavior).
             let pid = active.pid;
-            let text = active.suggestions[active.selected_idx].clone();
+            let insert_text = active.insert_texts[active.selected_idx].clone();
+            let full_text = active.suggestions[active.selected_idx].clone();
             let key = active.key.clone();
             let record_stat = !active.is_test && st.accepted_batches.insert(key);
             st.suppress_until =
                 Some(Instant::now() + Duration::from_millis(TAB_INSERT_SUPPRESS_MS));
             st.delete_recheck_deadline = None;
+            st.typing_recheck_deadline = None;
+            st.inline_dismissed_text = None;
             st.active = None;
             st.ui.hide();
             swallow = true;
-            to_insert = Some((pid, text, false, record_stat));
+            to_insert = Some((pid, insert_text, full_text, false, record_stat));
         } else if keycode == KEYCODE_ESCAPE && !has_mods {
             let key = active.key.clone();
             let is_test = active.is_test;
-            st.dismissed.insert(key);
+            let typed_prefix = active.typed_prefix.clone();
+            if inline_mode {
+                st.inline_dismissed_text = Some(typed_prefix);
+            } else {
+                st.dismissed.insert(key);
+            }
             st.delete_recheck_deadline = None;
+            st.typing_recheck_deadline = None;
             st.active = None;
             st.ui.hide();
             stat_dismissed = !is_test;
-        } else if cmd_only && keycode == KEYCODE_V {
-            // Pasting into empty composer: hide immediately
+        } else if inline_mode && (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER) && !has_mods {
+            // User hit Enter to send what they typed manually in inline mode
+            st.delete_recheck_deadline = None;
+            st.typing_recheck_deadline = None;
+            st.inline_dismissed_text = None;
+            st.active = None;
+            st.ui.hide();
+        } else if inline_mode && is_delete_or_undo_key(keycode, flags) {
             st.ui.hide();
             st.active = None;
-        } else if is_noop_on_empty_composer(keycode, flags, accept_key) {
+            st.inline_dismissed_text = None;
+            st.delete_recheck_deadline =
+                Some(Instant::now() + Duration::from_millis(DELETE_RECHECK_WINDOW_MS));
+            recheck_delay = Some(0.055);
+        } else if cmd_only && keycode == KEYCODE_V {
+            // Pasting into composer: hide immediately, recheck shortly for inline match
+            st.ui.hide();
+            st.active = None;
+            if st.user_config.inline_completion {
+                st.typing_recheck_deadline =
+                    Some(Instant::now() + Duration::from_millis(TYPING_RECHECK_WINDOW_MS));
+                recheck_delay = Some(0.06);
+            }
+        } else if !inline_mode && is_noop_on_empty_composer(keycode, flags, accept_key) {
             // Keep ghost prompt visible if user taps Backspace/Left/Return on an already-empty box
         } else if (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL)) == 0 {
             st.ui.hide();
             st.active = None;
+            if st.user_config.inline_completion {
+                st.inline_dismissed_text = None;
+                st.typing_recheck_deadline =
+                    Some(Instant::now() + Duration::from_millis(TYPING_RECHECK_WINDOW_MS));
+                recheck_delay = Some(0.045);
+            }
         }
     });
 
@@ -1102,19 +1348,19 @@ extern "C" fn event_tap_callback(
         schedule_refresh(delay);
     }
 
-    if let Some((pid, text, and_send, first_accept)) = to_insert {
+    if let Some((pid, insert_text, full_text, and_send, first_accept)) = to_insert {
         if let Some(composer) = ax::inspect_composer(pid) {
             let ok = if and_send {
-                ax::insert_and_submit(&composer, &text)
+                ax::insert_and_submit(&composer, &insert_text)
             } else {
-                ax::insert_into_composer(&composer, &text)
+                ax::insert_into_composer(&composer, &insert_text)
             };
             daemon_log(&format!(
                 "Accepted (inserted={}, sent={}): {:?}",
-                ok, and_send, text
+                ok, and_send, insert_text
             ));
             if ok && first_accept {
-                let recorded = text.clone();
+                let recorded = full_text.clone();
                 std::thread::spawn(move || stats::record_accepted(&recorded, and_send));
             }
         } else {
@@ -1166,10 +1412,19 @@ fn refresh_overlay(mtm: MainThreadMarker) {
             sync_menubar(mtm, st);
         }
 
+        // Reload recent_accepted from stats.json only when mtime changed (zero idle I/O)
+        let stp = stats::stats_path();
+        let stats_mtime = fs::metadata(&stp).ok().and_then(|m| m.modified().ok());
+        if st.stats_mtime != stats_mtime {
+            st.recent_accepted = stats::recent_accepted_prompts();
+            st.stats_mtime = stats_mtime;
+        }
+
         if st.user_config.paused {
             st.ui.hide();
             st.active = None;
             st.delete_recheck_deadline = None;
+            st.typing_recheck_deadline = None;
             return;
         }
 
@@ -1240,34 +1495,142 @@ fn refresh_overlay(mtm: MainThreadMarker) {
 
         st.last_window_title = composer.window_title.clone();
 
-        if !composer.is_empty
-            || composer.other_input_focused
+        if composer.other_input_focused
             || st.user_config.is_project_disabled(&[&composer.window_title])
         {
             st.ui.hide();
             st.active = None;
-            if !composer.is_empty {
-                if let Some(deadline) = st.delete_recheck_deadline {
-                    if Instant::now() < deadline {
-                        let timer = unsafe {
-                            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                                0.12,
-                                &st.event_target,
-                                objc2::sel!(onRefreshTimer:),
-                                None,
-                                false,
+            st.delete_recheck_deadline = None;
+            st.typing_recheck_deadline = None;
+            return;
+        }
+
+        if !composer.is_empty {
+            // Clear inline Esc dismissal as soon as the typed text changes
+            if st
+                .inline_dismissed_text
+                .as_deref()
+                .map(|d| d != composer.live_text)
+                .unwrap_or(false)
+            {
+                st.inline_dismissed_text = None;
+            }
+
+            let mut shown_inline = false;
+            if st.user_config.inline_completion
+                && composer.caret_at_end
+                && st.inline_dismissed_text.as_deref() != Some(composer.live_text.as_str())
+            {
+                let (chat_suggestions, batch_key, is_test) =
+                    match pick_suggestion(&st.ghost_state, &composer.window_title) {
+                        Some(entry)
+                            if (!composer.is_agent_running || entry.conversation_id == "test")
+                                && !st.dismissed.contains(&(entry.updated_at, entry.text.clone())) =>
+                        {
+                            (
+                                entry.ranked_list(),
+                                (entry.updated_at, entry.text.clone()),
+                                entry.conversation_id == "test",
                             )
-                        };
-                        st.pending_timer = Some(timer);
-                    } else {
-                        st.delete_recheck_deadline = None;
+                        }
+                        _ => (Vec::new(), (0, "history".to_string()), false),
+                    };
+
+                let matches = match_prefix_candidates(
+                    &composer.live_text,
+                    &chat_suggestions,
+                    &st.recent_accepted,
+                );
+                if !matches.is_empty() {
+                    let caret_x = composer.text_end_x.unwrap_or_else(|| {
+                        composer.rect.x + 10.0 + st.ui.measure_text_width(&composer.live_text)
+                    });
+                    let suggestions: Vec<String> =
+                        matches.iter().map(|m| m.full_text.clone()).collect();
+                    let insert_texts: Vec<String> =
+                        matches.iter().map(|m| m.suffix.clone()).collect();
+                    let selected_idx = st
+                        .active
+                        .as_ref()
+                        .filter(|a| {
+                            a.inline_start_x.is_some()
+                                && a.typed_prefix == composer.live_text
+                                && a.selected_idx < insert_texts.len()
+                        })
+                        .map(|a| a.selected_idx)
+                        .unwrap_or(0);
+                    let suffix = insert_texts[selected_idx].clone();
+                    let total = insert_texts.len();
+                    let accept_key = st.user_config.parsed_accept_key();
+                    if st.ui.show(
+                        mtm,
+                        composer.rect,
+                        &suffix,
+                        accept_key,
+                        selected_idx,
+                        total,
+                        Some(caret_x),
+                        false,
+                    ) {
+                        st.active = Some(ActiveSuggestion {
+                            pid,
+                            rect: composer.rect,
+                            suggestions,
+                            insert_texts,
+                            inline_start_x: Some(caret_x),
+                            typed_prefix: composer.live_text.clone(),
+                            selected_idx,
+                            key: batch_key,
+                            is_test,
+                        });
+                        shown_inline = true;
                     }
                 }
+            }
+
+            if !shown_inline {
+                st.ui.hide();
+                st.active = None;
+            }
+
+            // Keep bounded settle window alive while Chromium/Lexical commits recent delete/typing
+            let now = Instant::now();
+            let active_deadline = st
+                .delete_recheck_deadline
+                .filter(|&d| now < d)
+                .or_else(|| st.typing_recheck_deadline.filter(|&d| now < d));
+            if st
+                .delete_recheck_deadline
+                .map(|d| now >= d)
+                .unwrap_or(false)
+            {
+                st.delete_recheck_deadline = None;
+            }
+            if st
+                .typing_recheck_deadline
+                .map(|d| now >= d)
+                .unwrap_or(false)
+            {
+                st.typing_recheck_deadline = None;
+            }
+            if active_deadline.is_some() && !shown_inline {
+                let timer = unsafe {
+                    NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                        0.10,
+                        &st.event_target,
+                        objc2::sel!(onRefreshTimer:),
+                        None,
+                        false,
+                    )
+                };
+                st.pending_timer = Some(timer);
             }
             return;
         }
 
         st.delete_recheck_deadline = None;
+        st.typing_recheck_deadline = None;
+        st.inline_dismissed_text = None;
 
         let Some(entry) = pick_suggestion(&st.ghost_state, &composer.window_title) else {
             st.ui.hide();
@@ -1299,7 +1662,7 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         let selected_idx = st
             .active
             .as_ref()
-            .filter(|a| a.key == key && a.selected_idx < suggestions.len())
+            .filter(|a| a.inline_start_x.is_none() && a.key == key && a.selected_idx < suggestions.len())
             .map(|a| a.selected_idx)
             .unwrap_or(0);
 
@@ -1314,12 +1677,23 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         let text = suggestions[selected_idx].clone();
         let total = suggestions.len();
         let accept_key = st.user_config.parsed_accept_key();
-        st.ui
-            .show(mtm, composer.rect, &text, accept_key, selected_idx, total);
+        st.ui.show(
+            mtm,
+            composer.rect,
+            &text,
+            accept_key,
+            selected_idx,
+            total,
+            None,
+            true,
+        );
         st.active = Some(ActiveSuggestion {
             pid,
             rect: composer.rect,
+            insert_texts: suggestions.clone(),
             suggestions,
+            inline_start_x: None,
+            typed_prefix: String::new(),
             selected_idx,
             key,
             is_test: entry.conversation_id == "test",
@@ -1477,6 +1851,18 @@ define_class!(
         fn on_toggle_accept_and_send(&self, _sender: &NSMenuItem) {
             let mtm = MainThreadMarker::from(self);
             update_config_live(mtm, |cfg| cfg.accept_and_send = !cfg.accept_and_send);
+        }
+
+        #[unsafe(method(onToggleInlineCompletion:))]
+        fn on_toggle_inline_completion(&self, _sender: &NSMenuItem) {
+            let mtm = MainThreadMarker::from(self);
+            update_config_live(mtm, |cfg| cfg.inline_completion = !cfg.inline_completion);
+        }
+
+        #[unsafe(method(onToggleWorkspaceContext:))]
+        fn on_toggle_workspace_context(&self, _sender: &NSMenuItem) {
+            let mtm = MainThreadMarker::from(self);
+            update_config_live(mtm, |cfg| cfg.workspace_context = !cfg.workspace_context);
         }
 
         #[unsafe(method(onTogglePersonalize:))]
@@ -1672,6 +2058,10 @@ pub fn run_daemon() {
     let initial_mtime = fs::metadata(state_path()).ok().and_then(|m| m.modified().ok());
     let initial_cfg = load_config();
     let initial_cfg_mtime = fs::metadata(config_path()).ok().and_then(|m| m.modified().ok());
+    let initial_recent_accepted = stats::recent_accepted_prompts();
+    let initial_stats_mtime = fs::metadata(stats::stats_path())
+        .ok()
+        .and_then(|m| m.modified().ok());
     let initial_status_bar = if initial_cfg.show_menubar {
         Some(StatusBarUI::new(mtm, &target, initial_cfg.paused))
     } else {
@@ -1693,10 +2083,14 @@ pub fn run_daemon() {
             state_mtime: initial_mtime,
             user_config: initial_cfg,
             config_mtime: initial_cfg_mtime,
+            recent_accepted: initial_recent_accepted,
+            stats_mtime: initial_stats_mtime,
             ax_observer: initial_observer,
             last_ax_rearm_at: None,
             delete_recheck_deadline: None,
+            typing_recheck_deadline: None,
             suppress_until: None,
+            inline_dismissed_text: None,
             last_window_title: String::new(),
             dismissed: HashSet::new(),
             shown_batches: HashSet::new(),
@@ -1834,5 +2228,50 @@ mod tests {
         assert!(is_noop_on_empty_composer(KEYCODE_RIGHT, 0, AcceptKey::Tab));
         assert!(!is_noop_on_empty_composer(KEYCODE_RIGHT, 0, AcceptKey::Right));
         assert!(!is_noop_on_empty_composer(0, 0, AcceptKey::Tab));
+    }
+
+    #[test]
+    fn fish_style_prefix_completion_matches_chat_and_history_with_unicode() {
+        let chat = vec![
+            "Fix needless_bool in src/worker.rs and push".to_string(),
+            "Fammi vedere il diff completo".to_string(),
+            "È pronto il rilascio v0.4.0?".to_string(),
+        ];
+        let history = vec![
+            "Fix clippy warnings everywhere".to_string(),
+            "Run cargo test and clippy".to_string(),
+            "Fammi vedere il diff completo".to_string(), // duplicate of chat
+        ];
+
+        // 1-char prefix matches current chat suggestions only (not unrelated history)
+        let m1 = match_prefix_candidates("f", &chat, &history);
+        assert_eq!(m1.len(), 2);
+        assert_eq!(m1[0].suffix, "ix needless_bool in src/worker.rs and push");
+        assert!(!m1[0].from_history);
+        assert_eq!(m1[1].suffix, "ammi vedere il diff completo");
+
+        // 3+ char prefix also pulls deduplicated recent accepted history
+        let m2 = match_prefix_candidates("fix ", &chat, &history);
+        assert_eq!(m2.len(), 2);
+        assert_eq!(m2[0].suffix, "needless_bool in src/worker.rs and push");
+        assert!(!m2[0].from_history);
+        assert_eq!(m2[1].suffix, "clippy warnings everywhere");
+        assert!(m2[1].from_history);
+
+        // History-only match works at 3+ chars, blocked at 2 chars
+        assert!(match_prefix_candidates("ru", &chat, &history).is_empty());
+        let m3 = match_prefix_candidates("run", &chat, &history);
+        assert_eq!(m3.len(), 1);
+        assert_eq!(m3[0].suffix, " cargo test and clippy");
+
+        // Unicode accented characters slice safely on char boundaries
+        let m_uni = match_prefix_candidates("è pr", &chat, &history);
+        assert_eq!(m_uni.len(), 1);
+        assert_eq!(m_uni[0].suffix, "onto il rilascio v0.4.0?");
+
+        // Full exact match (empty suffix), whitespace-only, and multi-line return empty
+        assert!(match_prefix_candidates("Fammi vedere il diff completo", &chat, &history).is_empty());
+        assert!(match_prefix_candidates("   ", &chat, &history).is_empty());
+        assert!(match_prefix_candidates("fix\nline2", &chat, &history).is_empty());
     }
 }

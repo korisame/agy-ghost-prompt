@@ -22,6 +22,8 @@ type CGEventSourceRef = *const c_void;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
 const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
+const K_AX_VALUE_CGRECT_TYPE: u32 = 3;
+const K_AX_VALUE_CFRANGE_TYPE: u32 = 4;
 const K_CG_HID_EVENT_TAP: u32 = 0;
 
 #[repr(C)]
@@ -36,6 +38,20 @@ struct CGPoint {
 struct CGSize {
     width: f64,
     height: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+struct CFRange {
+    location: isize,
+    length: isize,
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -93,6 +109,13 @@ extern "C" {
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> AXError;
+    fn AXUIElementCopyParameterizedAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        parameter: CFTypeRef,
+        result: *mut CFTypeRef,
+    ) -> AXError;
+    fn AXValueCreate(the_type: u32, value_ptr: *const c_void) -> CFTypeRef;
     fn AXValueGetValue(value: CFTypeRef, the_type: u32, value_ptr: *mut c_void) -> bool;
     fn AXObserverCreate(
         application: i32,
@@ -160,7 +183,11 @@ pub struct Rect {
 pub struct ComposerInfo {
     pub window_title: String,
     pub rect: Rect,
+    pub live_text: String,
     pub is_empty: bool,
+    pub caret_at_end: bool,
+    /// Exact screen X pixel where typed single-line text ends (for inline Fish-shell completion).
+    pub text_end_x: Option<f64>,
     pub is_focused: bool,
     /// True if another text field / menu inside Antigravity currently holds keyboard focus
     pub other_input_focused: bool,
@@ -637,6 +664,166 @@ fn is_text_blank(s: &str) -> bool {
     })
 }
 
+fn collect_static_text_bounds(
+    el: AXUIElementRef,
+    depth: usize,
+    min_y: &mut f64,
+    max_y: &mut f64,
+    max_right: &mut f64,
+    found: &mut bool,
+) {
+    if depth > 6 {
+        return;
+    }
+    if get_str_attr(el, "AXRole").as_deref() == Some("AXStaticText") {
+        if let Some(r) = get_rect(el) {
+            *min_y = (*min_y).min(r.y);
+            *max_y = (*max_y).max(r.y + r.h);
+            *max_right = (*max_right).max(r.x + r.w);
+            *found = true;
+        }
+        return;
+    }
+    if let Some(ch) = get_attr(el, "AXChildren") {
+        let n = unsafe { CFArrayGetCount(ch) };
+        for i in 0..n {
+            let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
+            if !c.is_null() {
+                unsafe { CFRetain(c) };
+                collect_static_text_bounds(c, depth + 1, min_y, max_y, max_right, found);
+                unsafe { CFRelease(c) };
+            }
+        }
+        unsafe { CFRelease(ch) };
+    }
+}
+
+fn get_param_rect(el: AXUIElementRef, attr: &str, param: CFTypeRef) -> Option<CGRect> {
+    let k = cfstr(attr);
+    let mut out: CFTypeRef = ptr::null();
+    let err = unsafe { AXUIElementCopyParameterizedAttributeValue(el, k, param, &mut out) };
+    unsafe { CFRelease(k) };
+    if err != 0 || out.is_null() {
+        return None;
+    }
+    let mut br = CGRect::default();
+    let ok = unsafe {
+        AXValueGetValue(
+            out,
+            K_AX_VALUE_CGRECT_TYPE,
+            &mut br as *mut _ as *mut c_void,
+        )
+    };
+    unsafe { CFRelease(out) };
+    if ok {
+        Some(br)
+    } else {
+        None
+    }
+}
+
+/// Checks whether the composer caret sits cleanly at the end of single-line text (no selection)
+/// and resolves the exact screen X coordinate right after the last typed character.
+fn inspect_caret_and_text_end(
+    composer_el: AXUIElementRef,
+    rect: Rect,
+    live_text: &str,
+) -> (bool, Option<f64>) {
+    if live_text.is_empty() {
+        return (true, None);
+    }
+    if live_text.contains('\n') || rect.h > 48.0 {
+        return (false, None);
+    }
+
+    let utf16_len = live_text.encode_utf16().count() as isize;
+    if let Some(rng_val) = get_attr(composer_el, "AXSelectedTextRange") {
+        let mut r = CFRange::default();
+        let ok = unsafe {
+            AXValueGetValue(
+                rng_val,
+                K_AX_VALUE_CFRANGE_TYPE,
+                &mut r as *mut _ as *mut c_void,
+            )
+        };
+        unsafe { CFRelease(rng_val) };
+        if ok && (r.length != 0 || r.location != utf16_len) {
+            return (false, None);
+        }
+    }
+
+    // Tier 1a: Exact Chromium/Electron caret marker bounds
+    if let Some(marker_range) = get_attr(composer_el, "AXSelectedTextMarkerRange") {
+        let br = get_param_rect(composer_el, "AXBoundsForTextMarkerRange", marker_range);
+        unsafe { CFRelease(marker_range) };
+        if let Some(br) = br {
+            let right = br.origin.x + br.size.width;
+            if right > rect.x + 1.0
+                && right < rect.x + rect.w
+                && br.size.height > 4.0
+                && br.size.height <= 30.0
+            {
+                return (true, Some(right));
+            }
+        }
+    }
+
+    // Tier 1b: Full typed-range bounds (also catches soft-wrap if height > 30px)
+    let full_range = CFRange {
+        location: 0,
+        length: utf16_len,
+    };
+    let range_val = unsafe {
+        AXValueCreate(
+            K_AX_VALUE_CFRANGE_TYPE,
+            &full_range as *const _ as *const c_void,
+        )
+    };
+    if !range_val.is_null() {
+        let br = get_param_rect(composer_el, "AXBoundsForRange", range_val);
+        unsafe { CFRelease(range_val) };
+        if let Some(br) = br {
+            if br.size.height > 30.0 {
+                // Soft-wrapped onto multiple lines -> skip inline suffix completion
+                return (false, None);
+            }
+            let right = br.origin.x + br.size.width;
+            if br.size.width > 1.0
+                && br.size.height > 4.0
+                && br.origin.x >= rect.x - 2.0
+                && right < rect.x + rect.w
+            {
+                return (true, Some(right));
+            }
+        }
+    }
+
+    // Tier 2: Child AXStaticText bounding rect
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut max_right = f64::NEG_INFINITY;
+    let mut found = false;
+    collect_static_text_bounds(
+        composer_el,
+        0,
+        &mut min_y,
+        &mut max_y,
+        &mut max_right,
+        &mut found,
+    );
+    if found {
+        if max_y - min_y > 30.0 {
+            return (false, None);
+        }
+        if max_right > rect.x + 2.0 && max_right < rect.x + rect.w {
+            return (true, Some(max_right));
+        }
+    }
+
+    // Tier 3: caller falls back to AppKit NSFont width measurement
+    (true, None)
+}
+
 pub fn live_composer_text(composer_el: AXUIElementRef) -> String {
     // Chromium/Lexical caches stale AXValue on contenteditable after Backspace/delete.
     // The placeholder sibling & live child AXStaticText nodes always reflect the true DOM state.
@@ -724,11 +911,19 @@ pub fn inspect_composer(pid: i32) -> Option<ComposerInfo> {
     let is_empty = is_text_blank(&live_text);
     let is_focused = get_bool_attr(element.as_ptr(), "AXFocused").unwrap_or(false);
     let is_agent_running = detect_agent_running(element.as_ptr());
+    let (caret_at_end, text_end_x) = if is_empty {
+        (true, None)
+    } else {
+        inspect_caret_and_text_end(element.as_ptr(), rect, &live_text)
+    };
 
     Some(ComposerInfo {
         window_title,
         rect,
+        live_text,
         is_empty,
+        caret_at_end,
+        text_end_x,
         is_focused,
         other_input_focused,
         is_agent_running,

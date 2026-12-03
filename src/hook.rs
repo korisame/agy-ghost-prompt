@@ -897,10 +897,11 @@ pub fn build_prompt(
     snap: &DialogueSnapshot,
     warm_session: bool,
     style_examples: &[String],
+    workspace_pulse: Option<&str>,
     req_id: &str,
 ) -> String {
     let prefix = if warm_session {
-        "CRITICAL SESSION ISOLATION: Previous turns in this helper session belonged to completely unrelated chats. Ignore ALL prior messages, projects, filenames, and phrasing from earlier turns in this helper session. Base your suggestions EXCLUSIVELY on the <current_conversation> block below.\n"
+        "CRITICAL SESSION ISOLATION: Previous turns in this helper session belonged to completely unrelated chats. Ignore ALL prior messages, projects, filenames, and phrasing from earlier turns in this helper session. Base your suggestions EXCLUSIVELY on the <current_conversation> and <workspace_pulse> blocks below.\n"
     } else {
         ""
     };
@@ -922,6 +923,13 @@ pub fn build_prompt(
             joined
         )
     };
+    let (pulse_rule, pulse_block) = match workspace_pulse {
+        Some(p) if !p.trim().is_empty() => (
+            "- Ground suggestions in concrete details from <workspace_pulse> (exact modified files, unpushed commits, or failed command errors) when relevant rather than generic placeholders.\n",
+            format!("\n<workspace_pulse>\n{}\n</workspace_pulse>\n", p.trim()),
+        ),
+        _ => ("", String::new()),
+    };
     format!(
         "{}You are predicting the top 3 most likely next messages the USER will type into the chat composer right now, ranked from most likely (#1) to third most likely (#3), like Codex/Claude ghost-text autocomplete.\n\
          Rules:\n\
@@ -929,16 +937,18 @@ pub fn build_prompt(
          - Write every suggestion from the USER's perspective (an actionable command, direct answer/confirmation, or short follow-up question the user would send to the assistant — NEVER a question from the assistant to the user).\n\
          - Make the 3 suggestions genuinely distinct: #1 = most likely immediate next action or direct answer; #2 = strong alternative or refinement; #3 = natural verification, diff check, or follow-up question.\n\
          - CRITICAL LANGUAGE RULE: Look at the user's MOST RECENT message (\"{}\"). Write ALL suggestions STRICTLY in THAT EXACT language (e.g. if they just switched between Italian and English, switch immediately on this turn — even if earlier messages, code, or the assistant's reply use another language).\n\
-         {}\
+         {}{}\
          - Match the user's casual/direct tone. Each suggestion should be one concise line (4 to 14 words, max 95 characters), with no markdown or bullets.\n\
-         - Respond ONLY with a raw JSON object matching {{\"req_id\":\"{}\",\"suggestions\":[\"...\",\"...\",\"...\"]}} (no prose, no code fences). If no natural follow-up exists, output {{\"req_id\":\"{}\",\"suggestions\":[]}}.\n\n\
+         - Respond ONLY with a raw JSON object matching {{\"req_id\":\"{}\",\"suggestions\":[\"...\",\"...\",\"...\"]}} (no prose, no code fences). If no natural follow-up exists, output {{\"req_id\":\"{}\",\"suggestions\":[]}}.\n{}\n\
          <current_conversation req_id=\"{}\">\n{}</current_conversation>",
         prefix,
         req_id,
         lang_anchor,
         style_line,
+        pulse_rule,
         req_id,
         req_id,
+        pulse_block,
         req_id,
         snap.dialogue
     )
@@ -990,8 +1000,23 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
     } else {
         Vec::new()
     };
+    let workspace_pulse = if cfg.workspace_context {
+        let uris = meta
+            .as_ref()
+            .map(|m| m.workspace_uris.as_str())
+            .unwrap_or("");
+        crate::workspace::build_workspace_pulse(&[], "", uris, transcript_path)
+    } else {
+        None
+    };
     let req_id = next_request_id(conversation_id);
-    let prompt = build_prompt(&snap, false, &style_examples, &req_id);
+    let prompt = build_prompt(
+        &snap,
+        false,
+        &style_examples,
+        workspace_pulse.as_deref(),
+        &req_id,
+    );
     let started = Instant::now();
 
     let agy_bin = resolve_agy_bin();

@@ -26,13 +26,15 @@ Codex and Claude desktop apps predict your next prompt in grey ghost text inside
 ## Features
 
 - **2–3 ranked suggestions with instant cycling**: generates up to 3 distinct follow-ups in one `--json-schema` call (`1/3 · ⇥ Tab`, or compact `1/3 ⇥` on narrow split panes). Press **`Shift+Tab`** or **`↓` / `↑`** to cycle, **`Tab`** (or `→`) to insert, **`Backspace`** to restore ghost text when cleared back to empty, or **`Option+Tab`** to insert and send in one keystroke.
+- **Fish-shell inline typing completion**: start typing a prefix of any of the current chat's suggestions (1+ characters) or your recent accepted prompts (3+ characters) and the remaining suffix stays ghosted right after your cursor; hit `Tab` (or `Option+Tab`) to finish the line without re-inserting what you already typed.
+- **Workspace and Git pulse (lock-free)**: attaches a compact snapshot of your active Git repo (branch, commits ahead/behind, dirty filenames via `git --no-optional-locks`) plus any unresolved command failure from the latest turn so suggestions reference exact modified files and real errors instead of generic placeholders.
 - **Zero-polling, 0.0% idle CPU**: driven entirely by native macOS `AXObserver` (`AXFocusedUIElementChanged`, `AXTitleChanged`, `AXValueChanged`, `AXWindowMoved`, `AXWindowResized`), `NSWorkspace` activation/Space/wake notifications, and a kernel `kqueue` directory watcher.
-- **Native macOS UI**: click-through Cocoa `NSPanel` with a 120ms fade-in, multi-monitor and HiDPI coordinate mapping, automatic Light/Dark mode sync, and an optional monochrome **Menu Bar icon** (pause/resume, live model/theme/accept-key switchers, local stats, and update checker).
-- **Fast (~1.5–2s) and sleep/wake resilient**: keeps a warm `agy --input-format stream-json` process (default `gemini-4-hydrogen-low`) behind a local Unix socket with 60-minute warm retention and proactive background pre-warming on macOS wake.
+- **Native macOS UI**: click-through Cocoa `NSPanel` with a 120ms fade-in, transparent inline suffix alignment via macOS Accessibility caret bounds, multi-monitor and HiDPI coordinate mapping, automatic Light/Dark mode sync, and an optional monochrome **Menu Bar icon** (pause/resume, live feature/model/theme/accept-key switchers, local stats, and update checker).
+- **Fast (~1.5–2s) and sleep/wake resilient**: keeps a warm `agy --input-format stream-json` process (default `gemini-4-hydrogen-low`) behind a local Unix socket with per-request `req_id` correlation, 60-minute warm retention, and proactive background pre-warming on macOS wake.
 - **Clipboard-free insertion**: uses `CGEventKeyboardSetUnicodeString` to insert text directly into Electron/React without touching your clipboard or clipboard history.
 - **Instant language switching and local style matching**: anchors on your latest user message so switching languages (e.g. English/Italian) flips on turn 1, and optionally uses your last few locally accepted prompts to match your phrasing brevity (100% local, zero cloud telemetry).
-- **Per-conversation isolation**: resolves exact conversation titles from Antigravity's WAL-mode `conversation_summaries.db` (via native `libsqlite3` FFI with busy retries, LS RPC fallback, post-generation re-checks, and foreign-title guards) and skips subagent turns so concurrent chats stay isolated.
-- **Space, focus, and update safe**: checks `CGWindowListCopyWindowInfo` z-order (never floats over other apps or Spaces), hides while typing or running, auto-rotates logs at 512 KB, and never touches `/Applications/Antigravity.app`.
+- **Per-conversation isolation**: resolves exact conversation titles from Antigravity's WAL-mode `conversation_summaries.db` (via native `libsqlite3` FFI with busy retries, LS RPC fallback, post-generation re-checks, and foreign-title guards), correlates every worker turn with a unique `req_id`, and skips subagent turns so concurrent chats stay isolated.
+- **Space, focus, and update safe**: checks `CGWindowListCopyWindowInfo` z-order (never floats over other apps or Spaces), hides while running, auto-rotates logs at 512 KB, and never touches `/Applications/Antigravity.app`.
 
 ---
 
@@ -84,10 +86,10 @@ agy-ghost-prompt install
 ```
 
 ### Option B: One-command install (Prebuilt macOS Universal Binary — no Rust needed)
-Downloads the signed-ready universal binary (`arm64` + `x86_64`) from [Release `v0.3.2`](https://github.com/korisame/agy-ghost-prompt/releases/tag/v0.3.2) and runs `install`:
+Downloads the signed-ready universal binary (`arm64` + `x86_64`) from [Release `v0.4.0`](https://github.com/korisame/agy-ghost-prompt/releases/tag/v0.4.0) and runs `install`:
 
 ```bash
-curl -fsSL https://github.com/korisame/agy-ghost-prompt/releases/download/v0.3.2/agy-ghost-prompt-v0.3.2-macos-universal.tar.gz \
+curl -fsSL https://github.com/korisame/agy-ghost-prompt/releases/download/v0.4.0/agy-ghost-prompt-v0.4.0-macos-universal.tar.gz \
   | tar -xz -C /tmp agy-ghost-prompt && /tmp/agy-ghost-prompt install && rm -f /tmp/agy-ghost-prompt
 ```
 
@@ -126,8 +128,9 @@ launchctl kickstart -k gui/$(id -u)/com.agy-ghost-prompt.daemon
 | `Option+Tab` | Insert the highlighted follow-up **and send immediately** (`accept_and_send`) |
 | `Shift+Tab` or `↓` | Cycle to next suggestion (`1/3 → 2/3 → 3/3`) |
 | `↑` | Cycle to previous suggestion |
-| `Esc` | Dismiss suggestion for the current turn |
-| Any character | Hide ghost text immediately and type normally |
+| `Esc` | Dismiss suggestion for the current turn (or current inline prefix) |
+| Matching prefix | Keeps ghost-completing the remaining suffix inline (press `Tab` to finish) |
+| Any other character | Hides ghost text immediately and types normally |
 
 ---
 
@@ -143,6 +146,8 @@ Zero config is required. Customize via the Menu Bar icon or `~/.config/agy-ghost
   "max_age_secs": 604800,
   "accept_key": "tab",
   "accept_and_send": true,
+  "inline_completion": true,
+  "workspace_context": true,
   "show_menubar": true,
   "personalize_style": true,
   "paused": false,
@@ -158,6 +163,8 @@ Zero config is required. Customize via the Menu Bar icon or `~/.config/agy-ghost
 | `max_age_secs` | `604800` | Seconds before unused cached suggestions expire (default: 7 days; cleared immediately when you reply, accept, or dismiss). |
 | `accept_key` | `"tab"` | Key used to accept the ghost prompt: `"tab"`, `"right"` (Right Arrow), or `"both"`. |
 | `accept_and_send` | `true` | Enable `Option+Tab` to insert and immediately send the suggestion. |
+| `inline_completion` | `true` | Keep Fish-shell style inline suffix completion active while typing a matching prefix. |
+| `workspace_context` | `true` | Attach a compact lock-free Git repo + last failed command pulse to prompt generation. |
 | `show_menubar` | `true` | Show the minimal monochrome `⇥` Menu Bar icon (set `false` to hide completely). |
 | `personalize_style` | `true` | Use your last few locally accepted prompts to match your phrasing brevity/tone (100% local). |
 | `paused` | `false` | Pause ghost suggestion generation and overlay display. |

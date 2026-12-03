@@ -62,6 +62,10 @@ pub struct UserConfig {
     pub accept_key: String,
     /// Enable Option+Tab to accept and immediately press Return to send
     pub accept_and_send: bool,
+    /// Fish-shell style inline suffix completion while typing a matching prefix
+    pub inline_completion: bool,
+    /// Include compact Git repo status + recent tool failure pulse (<10ms) in prompt context
+    pub workspace_context: bool,
     /// Show minimal macOS Menu Bar status icon (zero Dock icon, 0.0% idle CPU)
     pub show_menubar: bool,
     /// Use your last few locally accepted prompts to match phrasing/brevity style
@@ -82,6 +86,8 @@ impl Default for UserConfig {
             max_age_secs: DEFAULT_MAX_AGE_SECS,
             accept_key: "tab".to_string(),
             accept_and_send: true,
+            inline_completion: true,
+            workspace_context: true,
             show_menubar: true,
             personalize_style: true,
             paused: false,

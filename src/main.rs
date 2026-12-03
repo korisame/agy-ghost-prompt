@@ -7,6 +7,7 @@ mod state;
 mod stats;
 mod update;
 mod worker;
+mod workspace;
 
 use std::env;
 
@@ -36,11 +37,13 @@ fn run_status() {
     println!("AXIsProcessTrusted: {}", ax::is_trusted());
     println!("Config file: {}", config::config_path().display());
     println!(
-        "Config: model={} theme={} accept_key={} accept_and_send={} menubar={} paused={} max_chars={} disabled_projects={:?}",
+        "Config: model={} theme={} accept_key={} accept_and_send={} inline={} workspace={} menubar={} paused={} max_chars={} disabled_projects={:?}",
         cfg.model,
         cfg.theme,
         cfg.accept_key,
         cfg.accept_and_send,
+        cfg.inline_completion,
+        cfg.workspace_context,
         cfg.show_menubar,
         cfg.paused,
         cfg.max_chars,
@@ -53,13 +56,15 @@ fn run_status() {
         std::thread::sleep(std::time::Duration::from_millis(100));
         if let Some(c) = ax::inspect_composer(pid) {
             println!(
-                "Composer: title={:?} rect=({:.1},{:.1},{:.1},{:.1}) empty={} focused={} running={}",
+                "Composer: title={:?} rect=({:.1},{:.1},{:.1},{:.1}) empty={} caret_end={} text_end_x={:?} focused={} running={}",
                 c.window_title,
                 c.rect.x,
                 c.rect.y,
                 c.rect.w,
                 c.rect.h,
                 c.is_empty,
+                c.caret_at_end,
+                c.text_end_x,
                 c.is_focused,
                 c.is_agent_running
             );
