@@ -177,11 +177,7 @@ fn has_pending_pipe_activity(fd: RawFd, buf: &[u8]) -> bool {
         revents: 0,
     };
     let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-    if rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
-    {
-        return true;
-    }
-    false
+    rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
 }
 
 struct WarmAgy {
