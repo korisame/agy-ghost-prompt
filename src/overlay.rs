@@ -35,6 +35,7 @@ use std::time::{Duration, Instant, SystemTime};
 static UPDATE_CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 const UPDATE_POLL_INTERVAL_SECS: f64 = 21_600.0; // check cache timestamp every 6h; network at most 1x/24h
+const KOFI_URL: &str = "https://ko-fi.com/shaungori";
 
 type CGEventTapProxy = *mut c_void;
 type CGEventRef = *mut c_void;
@@ -979,6 +980,14 @@ fn rebuild_status_menu(mtm: MainThreadMarker, menu: &NSMenu, target: &EventTarge
         mtm,
         "Check for Updates…",
         Some(objc2::sel!(onCheckUpdates:)),
+        Some(target),
+        false,
+        None,
+    ));
+    menu.addItem(&make_menu_item(
+        mtm,
+        "Buy Me a Coffee (Ko-fi)…",
+        Some(objc2::sel!(onOpenKofi:)),
         Some(target),
         false,
         None,
@@ -2104,6 +2113,11 @@ define_class!(
         #[unsafe(method(onCheckUpdates:))]
         fn on_check_updates(&self, _sender: &NSMenuItem) {
             trigger_update_check(true, true);
+        }
+
+        #[unsafe(method(onOpenKofi:))]
+        fn on_open_kofi(&self, _sender: &NSMenuItem) {
+            let _ = Command::new("/usr/bin/open").arg(KOFI_URL).spawn();
         }
 
         #[unsafe(method(onHideMenuBar:))]

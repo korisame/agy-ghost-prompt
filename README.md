@@ -3,6 +3,7 @@
 [![CI](https://github.com/korisame/agy-ghost-prompt/actions/workflows/ci.yml/badge.svg)](https://github.com/korisame/agy-ghost-prompt/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/korisame/agy-ghost-prompt)](https://github.com/korisame/agy-ghost-prompt/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20coffee-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/shaungori)
 
 Codex and Claude-style **`Tab`-to-accept ghost follow-up prompts** for the **Google Antigravity** macOS desktop app. Built in native Rust + AppKit (0.0% idle CPU, zero Electron patching).
 
@@ -86,10 +87,10 @@ agy-ghost-prompt install
 ```
 
 ### Option B: One-command install (Prebuilt macOS Universal Binary — no Rust needed)
-Downloads the signed-ready universal binary (`arm64` + `x86_64`) from [Release `v0.4.1`](https://github.com/korisame/agy-ghost-prompt/releases/tag/v0.4.1) and runs `install`:
+Downloads the signed-ready universal binary (`arm64` + `x86_64`) from [Release `v0.4.2`](https://github.com/korisame/agy-ghost-prompt/releases/tag/v0.4.2) and runs `install`:
 
 ```bash
-curl -fsSL https://github.com/korisame/agy-ghost-prompt/releases/download/v0.4.1/agy-ghost-prompt-v0.4.1-macos-universal.tar.gz \
+curl -fsSL https://github.com/korisame/agy-ghost-prompt/releases/download/v0.4.2/agy-ghost-prompt-v0.4.2-macos-universal.tar.gz \
   | tar -xz -C /tmp agy-ghost-prompt && /tmp/agy-ghost-prompt install && rm -f /tmp/agy-ghost-prompt
 ```
 
@@ -210,6 +211,6 @@ Removes the LaunchAgent, the `agy-ghost-prompt` entry in `~/.gemini/config/hooks
 
 ---
 
-## License
+## Support & License
 
-[MIT](LICENSE)
+Released under the [MIT License](LICENSE). If `agy-ghost-prompt` saves you time every day, you are always welcome to [buy me a coffee on Ko-fi](https://ko-fi.com/shaungori). Thank you!
