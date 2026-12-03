@@ -4,28 +4,35 @@
 [![Release](https://img.shields.io/github/v/release/korisame/agy-ghost-prompt)](https://github.com/korisame/agy-ghost-prompt/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Codex / Claude-style **`Tab`-to-accept ghost follow-up prompts** for the **Google Antigravity** macOS desktop app — built in native Rust + AppKit without patching or re-signing Antigravity.
+Codex and Claude-style **`Tab`-to-accept ghost follow-up prompts** for the **Google Antigravity** macOS desktop app. Built in native Rust + AppKit (0.0% idle CPU, zero Electron patching).
 
-![Live demo: cycling 3 ranked ghost suggestions with Shift+Tab and accepting with Tab](assets/demo.gif)
+![Live demo: Shift+Tab cycles 3 prompts, Tab inserts, Backspace restores ghost text, Option+Tab accepts and sends](assets/demo.gif)
+
+```bash
+brew install korisame/tap/agy-ghost-prompt
+agy-ghost-prompt install
+```
+
+*(Requires the [Antigravity CLI (`agy`)](https://antigravity.google/cli/install.sh) and macOS Accessibility permission for `AgyGhostPrompt`. See [Quick Install](#quick-install) for direct download or building from source.)*
 
 ---
 
 ## Why
 
-Both Codex and Claude desktop apps predict your most likely next prompt in subtle grey ghost text inside the empty composer so you can press `Tab` to insert it. Google Antigravity doesn't have this built in yet.
+Codex and Claude desktop apps predict your next prompt in grey ghost text inside the empty composer so you can press `Tab` to drop it in. Google Antigravity does not ship with this yet.
 
-`agy-ghost-prompt` adds it cleanly using Antigravity's official lifecycle hooks (`Stop` + `PreInvocation`), a pre-warmed `agy` CLI `stream-json` worker with `--json-schema`, and a zero-polling native macOS overlay daemon (~600 KB Rust binary, zero Dock icon, **0.0% idle CPU**).
+`agy-ghost-prompt` adds it using Antigravity's official lifecycle hooks (`Stop` and `PreInvocation`), a pre-warmed `agy` CLI `stream-json` worker with `--json-schema`, and a zero-polling native macOS overlay daemon (~600 KB universal binary, zero Dock icon, **0.0% idle CPU**).
 
 ## Features
 
-- **2–3 ranked suggestions with instant cycling** — generates up to 3 distinct follow-ups in one structured `--json-schema` call (`1/3 · ⇥ Tab`, or compact `1/3 ⇥` on narrow split panes). Press **`Shift+Tab`** or **`↓` / `↑`** when the composer is empty to cycle, **`Tab`** (or `→`) to insert, or **`Option+Tab`** to insert and send in one keystroke.
-- **Zero-polling, 0.0% idle CPU** — driven entirely by native macOS `AXObserver` (`AXFocusedUIElementChanged`, `AXTitleChanged`, `AXValueChanged`, `AXWindowMoved`, `AXWindowResized`), `NSWorkspace` activation/Space/wake notifications, and a kernel `kqueue` directory watcher for instant state/config updates.
-- **Native look & feel** — seamless click-through Cocoa `NSPanel` with a subtle 120ms fade-in, multi-monitor / HiDPI coordinate mapping, automatic Light/Dark mode sync, and an optional minimal **macOS Menu Bar icon** (pause/resume, live model/theme/accept-key switchers, acceptance stats, and update checker).
-- **Fast (~1.5–2s) & sleep/wake resilient** — keeps a warm `agy --input-format stream-json` process (default `gemini-4-hydrogen-low`) behind a local Unix socket with 60-minute warm retention and proactive background pre-warming on macOS wake.
-- **Clipboard-free insertion** — uses `CGEventKeyboardSetUnicodeString` to insert text directly into Electron/React without touching your clipboard or clipboard history.
-- **Instant language switching & local style personalization** — anchors strictly on your latest message so EN ↔ IT (or any language) flips on the very first turn, and optionally uses your last few locally accepted prompts to match your phrasing brevity (100% local, zero cloud telemetry).
-- **Per-conversation isolation** — resolves exact conversation titles directly from Antigravity's WAL-mode `conversation_summaries.db` (via native `libsqlite3` FFI with busy retries, LS RPC fallback, post-generation re-checks, and foreign-title guards) and skips subagent turns so concurrent chats never cross-contaminate.
-- **Space, focus & update-proof** — checks `CGWindowListCopyWindowInfo` z-order (never floats over other apps/Spaces), hides while typing or running, caps/rotates logs at 512 KB, and never modifies `/Applications/Antigravity.app`.
+- **2–3 ranked suggestions with instant cycling**: generates up to 3 distinct follow-ups in one `--json-schema` call (`1/3 · ⇥ Tab`, or compact `1/3 ⇥` on narrow split panes). Press **`Shift+Tab`** or **`↓` / `↑`** to cycle, **`Tab`** (or `→`) to insert, **`Backspace`** to restore ghost text when cleared back to empty, or **`Option+Tab`** to insert and send in one keystroke.
+- **Zero-polling, 0.0% idle CPU**: driven entirely by native macOS `AXObserver` (`AXFocusedUIElementChanged`, `AXTitleChanged`, `AXValueChanged`, `AXWindowMoved`, `AXWindowResized`), `NSWorkspace` activation/Space/wake notifications, and a kernel `kqueue` directory watcher.
+- **Native macOS UI**: click-through Cocoa `NSPanel` with a 120ms fade-in, multi-monitor and HiDPI coordinate mapping, automatic Light/Dark mode sync, and an optional monochrome **Menu Bar icon** (pause/resume, live model/theme/accept-key switchers, local stats, and update checker).
+- **Fast (~1.5–2s) and sleep/wake resilient**: keeps a warm `agy --input-format stream-json` process (default `gemini-4-hydrogen-low`) behind a local Unix socket with 60-minute warm retention and proactive background pre-warming on macOS wake.
+- **Clipboard-free insertion**: uses `CGEventKeyboardSetUnicodeString` to insert text directly into Electron/React without touching your clipboard or clipboard history.
+- **Instant language switching and local style matching**: anchors on your latest user message so switching languages (e.g. English/Italian) flips on turn 1, and optionally uses your last few locally accepted prompts to match your phrasing brevity (100% local, zero cloud telemetry).
+- **Per-conversation isolation**: resolves exact conversation titles from Antigravity's WAL-mode `conversation_summaries.db` (via native `libsqlite3` FFI with busy retries, LS RPC fallback, post-generation re-checks, and foreign-title guards) and skips subagent turns so concurrent chats stay isolated.
+- **Space, focus, and update safe**: checks `CGWindowListCopyWindowInfo` z-order (never floats over other apps or Spaces), hides while typing or running, auto-rotates logs at 512 KB, and never touches `/Applications/Antigravity.app`.
 
 ---
 
@@ -97,7 +104,7 @@ agy-ghost-prompt update
 ```
 
 What `install` does:
-1. Installs `~/.local/bin/agy-ghost-prompt` and packages `~/Applications/AgyGhostPrompt.app` (`LSUIElement`, no Dock icon).
+1. Packages `~/Applications/AgyGhostPrompt.app` (`LSUIElement`, no Dock icon) and uses Homebrew's symlink directly when installed via `brew` (or installs `~/.local/bin/agy-ghost-prompt` otherwise).
 2. Auto-detects any local Apple Development / Developer ID codesigning certificate in your Keychain so future rebuilds preserve Accessibility trust (falls back to ad-hoc signing otherwise).
 3. Safely merges the `agy-ghost-prompt` `Stop` and `PreInvocation` entries into `~/.gemini/config/hooks.json` without clobbering existing hooks.
 4. Installs and starts a LaunchAgent (`~/Library/LaunchAgents/com.agy-ghost-prompt.daemon.plist`) and opens **System Settings → Privacy & Security → Accessibility**.
