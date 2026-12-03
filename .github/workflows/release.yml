@@ -22,6 +22,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -60,11 +61,45 @@ jobs:
           cat dist/checksums-sha256.txt
           file dist/universal/agy-ghost-prompt
 
+      - name: Generate release notes
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          PREV_TAG=$(git tag --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)
+
+          # Extract matching section from CHANGELOG.md if present
+          NOTES=""
+          if [ -f CHANGELOG.md ]; then
+            NOTES=$(awk -v tag="$TAG" '
+              $0 ~ "^## \\[" tag "\\]" { capture=1; next }
+              capture && /^## \[/ { exit }
+              capture { print }
+            ' CHANGELOG.md | sed -e '/./,$!d')
+          fi
+
+          if [ -n "$NOTES" ]; then
+            printf '%s\n' "$NOTES" > dist/release-notes.md
+          else
+            echo "### Changes" > dist/release-notes.md
+            if [ -n "$PREV_TAG" ]; then
+              git log --no-merges --pretty=format:"- %s (%h)" "${PREV_TAG}..${TAG}" >> dist/release-notes.md
+            else
+              git log --no-merges --pretty=format:"- %s (%h)" -n 20 "$TAG" >> dist/release-notes.md
+            fi
+            printf '\n' >> dist/release-notes.md
+          fi
+
+          if [ -n "$PREV_TAG" ]; then
+            printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$REPO" "$PREV_TAG" "$TAG" >> dist/release-notes.md
+          fi
+          cat dist/release-notes.md
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
-          generate_release_notes: true
+          body_path: dist/release-notes.md
           files: |
             dist/agy-ghost-prompt-*-macos-universal.tar.gz
             dist/agy-ghost-prompt-*-macos-arm64.tar.gz
