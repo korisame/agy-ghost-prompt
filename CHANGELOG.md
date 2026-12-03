@@ -2,6 +2,13 @@
 
 All notable changes to `agy-ghost-prompt` are documented here.
 
+## [v0.4.4] - 2026-12-03
+
+### Bug Fixes
+- **Reliable post-reboot cold launch**: `attach_ax_observer` now checks every `AXObserverAddNotification` return code (`kAXErrorSuccess` / already registered) and refuses to cache a dead observer when Antigravity is still booting its Accessibility server right after macOS login/reboot.
+- **Bounded Electron renderer re-arm**: replaced the single 350ms retry on missing composer with a bounded ~18s stepped backoff (`cold_start_rearm_delay`) covering both cold window creation (`is_topmost_on_screen_window` before first window paint) and late Chromium renderer startup (`AXManualAccessibility` + `AXObserver` re-attach), automatically stopping once ready or exhausted (0.0% idle CPU).
+- **Event tap safeguard on activation**: re-enables `CGEventTap` and resets the re-arm budget whenever Antigravity activates or wakes so post-boot CPU spikes never leave the tap or observer stalled.
+
 ## [v0.4.3] - 2026-12-03
 
 ### Bug Fixes

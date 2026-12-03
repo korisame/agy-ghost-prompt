@@ -25,6 +25,8 @@ const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
 const K_AX_VALUE_CGRECT_TYPE: u32 = 3;
 const K_AX_VALUE_CFRANGE_TYPE: u32 = 4;
 const K_CG_HID_EVENT_TAP: u32 = 0;
+const K_AX_ERROR_SUCCESS: AXError = 0;
+const K_AX_ERROR_NOTIFICATION_ALREADY_REGISTERED: AXError = -25209;
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -397,6 +399,8 @@ pub fn any_antigravity_pid() -> Option<i32> {
 
 pub struct OwnedAXObserver {
     pub pid: i32,
+    pub registered_count: usize,
+    pub total_count: usize,
     observer: AXObserverRef,
     app_el: AXUIElementRef,
 }
@@ -420,11 +424,13 @@ impl Drop for OwnedAXObserver {
 
 /// Attaches a native macOS AXObserver to Antigravity's application element on the current CFRunLoop.
 /// Delivers zero-polling notifications on focus, title, value, selection, move, and resize changes.
+/// Returns `None` if Antigravity's AX server is not ready yet (e.g. cold launch after reboot)
+/// so callers never cache a dead observer with zero active subscriptions.
 pub fn attach_ax_observer(pid: i32, callback: AXObserverCallback) -> Option<OwnedAXObserver> {
-    enable_manual_accessibility(pid);
+    let _ = enable_manual_accessibility(pid);
     let mut observer: AXObserverRef = ptr::null_mut();
     let err = unsafe { AXObserverCreate(pid, callback, &mut observer) };
-    if err != 0 || observer.is_null() {
+    if err != K_AX_ERROR_SUCCESS || observer.is_null() {
         return None;
     }
 
@@ -447,12 +453,33 @@ pub fn attach_ax_observer(pid: i32, callback: AXObserverCallback) -> Option<Owne
         "AXUIElementDestroyed",
     ];
 
-    for notif in NOTIFICATIONS {
+    let mut registered = 0usize;
+    let mut focused_ok = false;
+    let mut title_ok = false;
+
+    for &notif in NOTIFICATIONS {
         let k = cfstr(notif);
-        unsafe {
-            let _ = AXObserverAddNotification(observer, app_el, k, ptr::null_mut());
+        let add_err = unsafe {
+            let e = AXObserverAddNotification(observer, app_el, k, ptr::null_mut());
             CFRelease(k);
+            e
+        };
+        if add_err == K_AX_ERROR_SUCCESS || add_err == K_AX_ERROR_NOTIFICATION_ALREADY_REGISTERED {
+            registered += 1;
+            if notif == "AXFocusedUIElementChanged" {
+                focused_ok = true;
+            } else if notif == "AXTitleChanged" {
+                title_ok = true;
+            }
         }
+    }
+
+    if registered == 0 || !focused_ok || !title_ok {
+        unsafe {
+            CFRelease(app_el);
+            CFRelease(observer as CFTypeRef);
+        }
+        return None;
     }
 
     unsafe {
@@ -464,22 +491,26 @@ pub fn attach_ax_observer(pid: i32, callback: AXObserverCallback) -> Option<Owne
 
     Some(OwnedAXObserver {
         pid,
+        registered_count: registered,
+        total_count: NOTIFICATIONS.len(),
         observer,
         app_el,
     })
 }
 
-pub fn enable_manual_accessibility(pid: i32) {
+pub fn enable_manual_accessibility(pid: i32) -> bool {
     let app = unsafe { AXUIElementCreateApplication(pid) };
     if app.is_null() {
-        return;
+        return false;
     }
     let k = cfstr("AXManualAccessibility");
-    unsafe {
-        AXUIElementSetAttributeValue(app, k, kCFBooleanTrue);
+    let err = unsafe {
+        let e = AXUIElementSetAttributeValue(app, k, kCFBooleanTrue);
         CFRelease(k);
         CFRelease(app);
-    }
+        e
+    };
+    err == K_AX_ERROR_SUCCESS
 }
 
 pub fn get_active_window_title() -> Option<String> {

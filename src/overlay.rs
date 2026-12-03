@@ -1133,7 +1133,8 @@ struct DaemonState {
     available_update: Option<(String, String)>,
     update_mtime: Option<SystemTime>,
     ax_observer: Option<OwnedAXObserver>,
-    last_ax_rearm_at: Option<Instant>,
+    /// Bounded retry counter while Antigravity cold-launches after reboot or reloads its renderer.
+    ax_rearm_attempts: u32,
     /// Bounded post-delete settle window so Electron/Lexical DOM updates are always caught
     /// when text is deleted back to empty (zero polling outside this 800ms window).
     delete_recheck_deadline: Option<Instant>,
@@ -1529,13 +1530,50 @@ extern "C" fn event_tap_callback(
     }
 }
 
+/// Bounded stepped backoff (seconds, ~18s total) for re-arming `AXObserver` and
+/// `AXManualAccessibility` while Antigravity cold-launches after reboot or recreates
+/// its Electron renderer. Returns `None` once exhausted so idle CPU stays 0.0%.
+fn cold_start_rearm_delay(attempt: u32) -> Option<f64> {
+    const DELAYS: &[f64] = &[0.35, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.0, 2.5, 3.0, 3.0];
+    DELAYS.get(attempt as usize).copied()
+}
+
+fn schedule_cold_rearm(st: &mut DaemonState, max_attempts: Option<u32>) -> bool {
+    if let Some(cap) = max_attempts {
+        if st.ax_rearm_attempts >= cap {
+            return false;
+        }
+    }
+    let Some(delay) = cold_start_rearm_delay(st.ax_rearm_attempts) else {
+        return false;
+    };
+    st.ax_rearm_attempts += 1;
+    if let Some(old) = st.pending_timer.take() {
+        old.invalidate();
+    }
+    let timer = unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+            delay,
+            &st.event_target,
+            objc2::sel!(onRefreshTimer:),
+            None,
+            false,
+        )
+    };
+    st.pending_timer = Some(timer);
+    true
+}
+
 fn ensure_observer_attached(st: &mut DaemonState, pid: i32) {
     if st.ax_observer.as_ref().map(|o| o.pid) == Some(pid) {
         return;
     }
     st.ax_observer = ax::attach_ax_observer(pid, ax_observer_callback);
-    if st.ax_observer.is_some() {
-        daemon_log(&format!("AXObserver attached to Antigravity pid={}", pid));
+    if let Some(ref obs) = st.ax_observer {
+        daemon_log(&format!(
+            "AXObserver attached to Antigravity pid={} ({}/{} notifications)",
+            pid, obs.registered_count, obs.total_count
+        ));
     }
 }
 
@@ -1664,36 +1702,37 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         if !ax::is_topmost_on_screen_window(pid) {
             st.ui.hide();
             st.active = None;
+            // During cold launch after reboot, Antigravity can be frontmost for several seconds
+            // before its first Electron window appears or its AX server accepts subscriptions.
+            if st.ax_observer.is_none() {
+                schedule_cold_rearm(st, None);
+            } else {
+                // Brief settle for Space transitions / app activation animations
+                schedule_cold_rearm(st, Some(4));
+            }
             return;
         }
 
         let Some(composer) = ax::inspect_composer(pid) else {
             st.ui.hide();
             st.active = None;
-            // Self-heal if Electron recreated its renderer after wake/reload and dropped AXManualAccessibility
-            let should_rearm = st
-                .last_ax_rearm_at
-                .map(|t| t.elapsed() >= Duration::from_secs(3))
-                .unwrap_or(true);
-            if should_rearm {
-                st.last_ax_rearm_at = Some(Instant::now());
-                ax::enable_manual_accessibility(pid);
-                if let Some(old) = st.pending_timer.take() {
-                    old.invalidate();
-                }
-                let timer = unsafe {
-                    NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                        0.35,
-                        &st.event_target,
-                        objc2::sel!(onRefreshTimer:),
-                        None,
-                        false,
-                    )
-                };
-                st.pending_timer = Some(timer);
+            // Self-heal during Electron cold launch (renderer spawns seconds after NSApplication)
+            // or after renderer reload/wake by re-enabling AXManualAccessibility and re-attaching
+            // AXObserver within a bounded ~18s backoff window (0.0% idle CPU once stopped).
+            let _ = ax::enable_manual_accessibility(pid);
+            if st.ax_observer.is_none() || st.ax_rearm_attempts == 2 || st.ax_rearm_attempts == 5 {
+                st.ax_observer = None;
+                ensure_observer_attached(st, pid);
             }
+            schedule_cold_rearm(st, None);
             return;
         };
+
+        // Composer is live: if AXObserver failed earlier during boot, attach now and clear retry budget
+        if st.ax_observer.is_none() {
+            ensure_observer_attached(st, pid);
+        }
+        st.ax_rearm_attempts = 0;
 
         st.last_window_title = composer.window_title.clone();
 
@@ -2015,13 +2054,14 @@ define_class!(
 
         #[unsafe(method(onWorkspaceEvent:))]
         fn on_workspace_event(&self, _notif: &NSNotification) {
-            // Immediate pass + settle pass for Space transitions / window activation
+            // Immediate pass + bounded cold-launch/Space settle for window activation
             if ax::frontmost_antigravity_pid().is_none() {
                 let any_running = ax::any_antigravity_pid().is_some();
                 STATE.with(|cell| {
                     if let Some(ref mut st) = *cell.borrow_mut() {
                         st.ui.hide();
                         st.active = None;
+                        st.ax_rearm_attempts = 0;
                         st.last_window_title.clear();
                         if !any_running {
                             st.ax_observer = None;
@@ -2029,6 +2069,14 @@ define_class!(
                     }
                 });
             } else {
+                STATE.with(|cell| {
+                    if let Some(ref mut st) = *cell.borrow_mut() {
+                        st.ax_rearm_attempts = 0;
+                        if !st.tap_port.is_null() {
+                            unsafe { CGEventTapEnable(st.tap_port, true) };
+                        }
+                    }
+                });
                 schedule_refresh(0.06);
             }
         }
@@ -2042,7 +2090,7 @@ define_class!(
                     }
                     // Force fresh AXObserver + AXManualAccessibility after macOS sleep/wake
                     st.ax_observer = None;
-                    st.last_ax_rearm_at = None;
+                    st.ax_rearm_attempts = 0;
                     st.ui.hide();
                     st.active = None;
                 }
@@ -2331,8 +2379,11 @@ pub fn run_daemon() {
     };
     let initial_observer = ax::any_antigravity_pid().and_then(|pid| {
         let obs = ax::attach_ax_observer(pid, ax_observer_callback);
-        if obs.is_some() {
-            daemon_log(&format!("AXObserver attached to Antigravity pid={}", pid));
+        if let Some(ref o) = obs {
+            daemon_log(&format!(
+                "AXObserver attached to Antigravity pid={} ({}/{} notifications)",
+                pid, o.registered_count, o.total_count
+            ));
         }
         obs
     });
@@ -2350,7 +2401,7 @@ pub fn run_daemon() {
             available_update: initial_available_update,
             update_mtime: initial_update_mtime,
             ax_observer: initial_observer,
-            last_ax_rearm_at: None,
+            ax_rearm_attempts: 0,
             delete_recheck_deadline: None,
             typing_recheck_deadline: None,
             suppress_until: None,
@@ -2575,5 +2626,20 @@ mod tests {
             pick_suggestion_with_fallback(&st, "Ghost prompt - Outside of...", Some("conv-other"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cold_start_rearm_backoff_is_bounded_for_zero_idle_cpu() {
+        let mut total = 0.0;
+        let mut count = 0u32;
+        while let Some(d) = cold_start_rearm_delay(count) {
+            assert!(d > 0.0 && d <= 3.0);
+            total += d;
+            count += 1;
+            assert!(count < 30, "backoff must terminate");
+        }
+        assert!((8..=15).contains(&count));
+        assert!((12.0..=25.0).contains(&total));
+        assert!(cold_start_rearm_delay(count).is_none());
     }
 }
