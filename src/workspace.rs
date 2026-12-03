@@ -524,8 +524,8 @@ mod tests {
 
     #[test]
     fn extracts_recent_paths_ignoring_brain_dir() {
-        let line = r#"{"type":"PLANNER_RESPONSE","content":"Fixed [worker.rs](file:///Users/shaun/repo/src/worker.rs#L10) and [log](file:///Users/shaun/.gemini/antigravity/brain/abc/log.txt)"}"#;
+        let line = r#"{"type":"PLANNER_RESPONSE","content":"Fixed [worker.rs](file:///Users/dev/repo/src/worker.rs#L10) and [log](file:///Users/dev/.gemini/antigravity/brain/abc/log.txt)"}"#;
         let paths = extract_recent_paths_from_transcript(line);
-        assert_eq!(paths, vec![PathBuf::from("/Users/shaun/repo/src/worker.rs")]);
+        assert_eq!(paths, vec![PathBuf::from("/Users/dev/repo/src/worker.rs")]);
     }
 }
