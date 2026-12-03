@@ -14,7 +14,7 @@ use std::io::{self, Read};
 use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[link(name = "sqlite3")]
 extern "C" {
@@ -515,7 +515,11 @@ fn exec_pragma_query_only(db: *mut c_void) -> bool {
     rc == SQLITE_DONE || rc == SQLITE_OK
 }
 
-fn open_sqlite(db_path: &str, readwrite_query_only: bool) -> Result<*mut c_void, c_int> {
+fn open_sqlite_with_timeout(
+    db_path: &str,
+    readwrite_query_only: bool,
+    busy_timeout_ms: c_int,
+) -> Result<*mut c_void, c_int> {
     let Ok(c_path) = CString::new(db_path) else {
         return Err(SQLITE_CANTOPEN);
     };
@@ -532,12 +536,16 @@ fn open_sqlite(db_path: &str, readwrite_query_only: bool) -> Result<*mut c_void,
         }
         return Err(rc);
     }
-    unsafe { sqlite3_busy_timeout(db, 1500) };
+    unsafe { sqlite3_busy_timeout(db, busy_timeout_ms) };
     if readwrite_query_only && !exec_pragma_query_only(db) {
         unsafe { sqlite3_close(db) };
         return Err(SQLITE_READONLY);
     }
     Ok(db)
+}
+
+fn open_sqlite(db_path: &str, readwrite_query_only: bool) -> Result<*mut c_void, c_int> {
+    open_sqlite_with_timeout(db_path, readwrite_query_only, 1500)
 }
 
 fn query_sqlite_meta_once(
@@ -639,6 +647,114 @@ fn conversation_summaries_db_path() -> Option<String> {
     } else {
         None
     }
+}
+
+pub type DbFileStamp = (Option<(SystemTime, u64)>, Option<(SystemTime, u64)>);
+
+fn file_stamp(path: &str) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// Returns `(db_stamp, wal_stamp)` for Antigravity's `conversation_summaries.db`
+/// so callers can cache title-to-conversation_id lookups with zero idle SQLite I/O.
+pub fn conversation_summaries_stamp() -> DbFileStamp {
+    let Some(db_path) = conversation_summaries_db_path() else {
+        return (None, None);
+    };
+    let wal_path = format!("{}-wal", db_path);
+    (file_stamp(&db_path), file_stamp(&wal_path))
+}
+
+fn resolve_conversation_id_in_db_once(
+    db_path: &str,
+    window_title: &str,
+    readwrite_query_only: bool,
+) -> Result<Option<String>, c_int> {
+    let norm_win = normalize_title(window_title);
+    if norm_win.is_empty() {
+        return Ok(None);
+    }
+    // Keep busy timeout tiny (50ms) since this runs as a UI fallback on title miss
+    let db = open_sqlite_with_timeout(db_path, readwrite_query_only, 50)?;
+    let sql = CString::new(
+        "SELECT conversation_id, title FROM conversation_summaries \
+         WHERE title != '' AND nesting_depth = 0 AND parent_conversation_id = '' \
+         ORDER BY last_modified_time DESC LIMIT 500",
+    )
+    .unwrap();
+    let mut stmt: *mut c_void = ptr::null_mut();
+    let prep = unsafe { sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) };
+    if prep != SQLITE_OK || stmt.is_null() {
+        unsafe { sqlite3_close(db) };
+        return Err(prep);
+    }
+
+    let mut exact_match: Option<String> = None;
+    let mut fuzzy_match: Option<String> = None;
+    let mut rc;
+    loop {
+        rc = unsafe { sqlite3_step(stmt) };
+        if rc == SQLITE_ROW {
+            let row_id = col_str(stmt, 0);
+            let row_title = col_str(stmt, 1);
+            if row_id.is_empty() || row_title.is_empty() {
+                continue;
+            }
+            let norm_row = normalize_title(&row_title);
+            if norm_row == norm_win {
+                exact_match = Some(row_id);
+                break;
+            }
+            if fuzzy_match.is_none() && titles_match_window(&norm_row, window_title) {
+                fuzzy_match = Some(row_id);
+            }
+        } else {
+            break;
+        }
+    }
+
+    unsafe {
+        sqlite3_finalize(stmt);
+        sqlite3_close(db);
+    }
+
+    if rc == SQLITE_ROW || rc == SQLITE_DONE {
+        Ok(exact_match.or(fuzzy_match))
+    } else {
+        Err(rc)
+    }
+}
+
+pub fn resolve_conversation_id_in_db(
+    db_path: &str,
+    window_title: &str,
+) -> Result<Option<String>, ()> {
+    if is_generic_window_title(window_title) {
+        return Ok(None);
+    }
+    match resolve_conversation_id_in_db_once(db_path, window_title, false) {
+        Ok(val) => Ok(val),
+        Err(rc) if rc == SQLITE_READONLY || rc == SQLITE_CANTOPEN => {
+            resolve_conversation_id_in_db_once(db_path, window_title, true).map_err(|_| ())
+        }
+        Err(_) => Err(()),
+    }
+}
+
+/// Resolves the most recently modified top-level `conversation_id` whose current title
+/// in Antigravity's `conversation_summaries.db` matches `window_title`.
+/// Returns `Err(())` on transient SQLite contention so callers do not cache a miss.
+pub fn resolve_conversation_id_for_window_title(
+    window_title: &str,
+) -> Result<Option<String>, ()> {
+    if is_generic_window_title(window_title) {
+        return Ok(None);
+    }
+    let Some(db_path) = conversation_summaries_db_path() else {
+        return Ok(None);
+    };
+    resolve_conversation_id_in_db(&db_path, window_title)
 }
 
 fn sqlite_title_belongs_to_other_conversation_once(
@@ -776,29 +892,38 @@ pub enum TitleResolution {
 
 /// Resolves a conversation's window title safely after generation finishes, ensuring a background
 /// chat can NEVER overwrite an unrelated active window's suggestions if SQLite was busy or lagging.
+/// Always checks SQLite post-generation first so renames that happen while generating are reflected immediately.
 pub fn finalize_window_title(
     conversation_id: &str,
     pre_title: Option<String>,
     ls_address: Option<&str>,
     csrf_token: Option<&str>,
 ) -> TitleResolution {
+    if let Some(db_path) = conversation_summaries_db_path() {
+        match query_sqlite_meta(&db_path, conversation_id) {
+            Err(()) => return TitleResolution::Subagent,
+            Ok(Some(meta)) => {
+                if let Some(t) = meta.title {
+                    if !is_generic_window_title(&t) {
+                        return TitleResolution::Matched(t);
+                    }
+                }
+            }
+            Ok(None) => {}
+        }
+    }
+
     if let Some(t) = pre_title {
         if !is_generic_window_title(&t) {
             return TitleResolution::Matched(t);
         }
     }
 
-    // Re-query SQLite + RPC after `agy` generation (gives Antigravity 2–4s to flush new titles/WAL)
-    match resolve_conversation_meta_with_rpc(conversation_id, ls_address, csrf_token) {
+    // Fallback to Language Server RPC if SQLite has not flushed a brand-new chat title yet
+    match resolve_conversation_title_rpc(conversation_id, ls_address, csrf_token) {
         Err(()) => return TitleResolution::Subagent,
-        Ok(Some(meta)) => {
-            if let Some(t) = meta.title {
-                if !is_generic_window_title(&t) {
-                    return TitleResolution::Matched(t);
-                }
-            }
-        }
-        Ok(None) => {}
+        Ok(Some(t)) if !is_generic_window_title(&t) => return TitleResolution::Matched(t),
+        Ok(_) => {}
     }
 
     let state = load_state();
@@ -1262,9 +1387,10 @@ mod tests {
         let statements = [
             "PRAGMA journal_mode = WAL;",
             "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0, parent_conversation_id text NOT NULL DEFAULT '', project_id text NOT NULL DEFAULT '', workspace_uris text NOT NULL DEFAULT '', last_modified_time text NOT NULL DEFAULT '');",
-            "INSERT INTO conversation_summaries VALUES ('conv-a', 'Building AI Follow-Up Prompts', 0, '', '', '', '2026-12-02 11:00:00');",
+            "INSERT INTO conversation_summaries VALUES ('conv-a', 'Ghost prompt', 0, '', '', '', '2026-12-02 11:00:00');",
+            "INSERT INTO conversation_summaries VALUES ('conv-a2', 'Ghost prompt extended notes', 0, '', '', '', '2026-12-02 12:00:00');",
             "INSERT INTO conversation_summaries VALUES ('conv-b', 'Analisi B2B Graziella Pontevecchio', 0, '', '', '', '2026-12-02 10:00:00');",
-            "INSERT INTO conversation_summaries VALUES ('sub-1', '', 1, 'conv-a', '', '', '2026-12-02 11:01:00');",
+            "INSERT INTO conversation_summaries VALUES ('sub-1', 'Ghost prompt', 1, 'conv-a', '', '', '2026-12-02 13:00:00');",
         ];
         for sql in statements {
             let c_sql = CString::new(sql).unwrap();
@@ -1280,7 +1406,7 @@ mod tests {
         unsafe { sqlite3_close(db) };
 
         let meta_a = query_sqlite_meta(&path_str, "conv-a").unwrap().unwrap();
-        assert_eq!(meta_a.title.as_deref(), Some("Building AI Follow-Up Prompts"));
+        assert_eq!(meta_a.title.as_deref(), Some("Ghost prompt"));
         assert!(query_sqlite_meta(&path_str, "sub-1").is_err());
         assert!(query_sqlite_meta(&path_str, "missing").unwrap().is_none());
 
@@ -1299,6 +1425,22 @@ mod tests {
             "New Conversation",
             "conv-a"
         ));
+
+        // Exact normalized title match wins over newer prefix-only match and ignores newer subagents
+        assert_eq!(
+            resolve_conversation_id_in_db(&path_str, "Ghost prompt - Outside of...").unwrap(),
+            Some("conv-a".to_string())
+        );
+        // Truncated Antigravity header still resolves cleanly
+        assert_eq!(
+            resolve_conversation_id_in_db(&path_str, "Analisi B2B Graziella Pon...").unwrap(),
+            Some("conv-b".to_string())
+        );
+        // Generic titles never resolve
+        assert_eq!(
+            resolve_conversation_id_in_db(&path_str, "New Conversation").unwrap(),
+            None
+        );
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{}-wal", path_str));

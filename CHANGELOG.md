@@ -2,6 +2,14 @@
 
 All notable changes to `agy-ghost-prompt` are documented here.
 
+## [v0.4.3] - 2026-12-03
+
+### Bug Fixes
+- **Keep ghost prompts visible after renaming a chat**: when a conversation is manually renamed or auto-titled after its suggestions were saved under a previous title, the overlay now falls back to matching by exact `conversation_id` via Antigravity's local WAL-mode `conversation_summaries.db`.
+- **Zero idle SQLite overhead**: the `conversation_id` lookup runs only on a title miss when suggestions exist, uses a 50ms read-only busy timeout (zero UI thread stalls), ignores subagent rows, prefers exact normalized title matches over prefix matches, and caches results against both `.db` and `.db-wal` file stamps.
+- **Fresh titles on mid-generation renames**: `finalize_window_title` now checks SQLite post-generation before falling back to the pre-generation title so renames performed while suggestions are generating are saved immediately under the new title.
+- **Diagnostics**: `agy-ghost-prompt status` now prints whether the active composer matched a suggestion directly by title or via renamed `conversation_id`.
+
 ## [v0.4.2] - 2026-12-03
 
 ### Highlights

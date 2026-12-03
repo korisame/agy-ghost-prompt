@@ -335,6 +335,63 @@ pub fn pick_suggestion_at_with_age<'a>(
     None
 }
 
+/// Fallback lookup by exact `conversation_id` when a chat was manually renamed
+/// or auto-titled after its suggestions were saved under a previous title.
+pub fn pick_suggestion_by_conversation_id<'a>(
+    state: &'a GhostState,
+    conversation_id: &str,
+) -> Option<&'a SuggestionEntry> {
+    pick_suggestion_by_conversation_id_at_with_age(
+        state,
+        conversation_id,
+        now_secs(),
+        load_config().max_age_secs,
+    )
+}
+
+#[allow(dead_code)]
+pub fn pick_suggestion_by_conversation_id_at<'a>(
+    state: &'a GhostState,
+    conversation_id: &str,
+    now: u64,
+) -> Option<&'a SuggestionEntry> {
+    pick_suggestion_by_conversation_id_at_with_age(state, conversation_id, now, MAX_AGE_SECS)
+}
+
+pub fn pick_suggestion_by_conversation_id_at_with_age<'a>(
+    state: &'a GhostState,
+    conversation_id: &str,
+    now: u64,
+    max_age: u64,
+) -> Option<&'a SuggestionEntry> {
+    if conversation_id.is_empty() {
+        return None;
+    }
+
+    let best_by_title = state
+        .by_title
+        .values()
+        .filter(|entry| {
+            entry.conversation_id == conversation_id
+                && now.saturating_sub(entry.updated_at) <= max_age
+                && entry.has_suggestions()
+        })
+        .max_by_key(|entry| entry.updated_at);
+
+    let best_latest = state.latest.as_ref().filter(|entry| {
+        entry.conversation_id == conversation_id
+            && now.saturating_sub(entry.updated_at) <= max_age
+            && entry.has_suggestions()
+    });
+
+    match (best_by_title, best_latest) {
+        (Some(a), Some(b)) => Some(if b.updated_at > a.updated_at { b } else { a }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,6 +575,54 @@ mod tests {
         assert_eq!(
             pick_suggestion_at(&st, "Fix Auth...", 5010).map(|e| e.text.as_str()),
             Some("Run auth tests")
+        );
+    }
+
+    #[test]
+    fn picks_renamed_chat_by_conversation_id_and_respects_expiry() {
+        let mut st = GhostState::default();
+        let entry = SuggestionEntry::from_suggestions(
+            vec!["Show the new CHANGELOG.md".into()],
+            "conv-renamed".into(),
+            Some("Building AI Follow-Up Prompts".into()),
+            10_000,
+        )
+        .unwrap();
+        st.by_title
+            .insert("building ai follow-up prompts".into(), entry);
+
+        // Title lookup misses once the user renames the chat to "Ghost prompt"
+        assert!(pick_suggestion_at(&st, "Ghost prompt - Outside of...", 10_500).is_none());
+
+        // Conversation ID fallback still finds the unexpired suggestion
+        assert_eq!(
+            pick_suggestion_by_conversation_id_at(&st, "conv-renamed", 10_500)
+                .map(|e| e.text.as_str()),
+            Some("Show the new CHANGELOG.md")
+        );
+        // Unrelated conversation IDs never match
+        assert!(pick_suggestion_by_conversation_id_at(&st, "conv-other", 10_500).is_none());
+        // Expired entries are still ignored
+        assert!(
+            pick_suggestion_by_conversation_id_at(&st, "conv-renamed", 10_000 + MAX_AGE_SECS + 1)
+                .is_none()
+        );
+
+        // Auto-titled first turn saved only in `latest` (window_title: None) also resolves
+        let st_latest = GhostState {
+            latest: SuggestionEntry::from_suggestions(
+                vec!["Run cargo test".into()],
+                "conv-fresh".into(),
+                None,
+                20_000,
+            ),
+            ..Default::default()
+        };
+        assert!(pick_suggestion_at(&st_latest, "Fix Docker Build", 20_010).is_none());
+        assert_eq!(
+            pick_suggestion_by_conversation_id_at(&st_latest, "conv-fresh", 20_010)
+                .map(|e| e.text.as_str()),
+            Some("Run cargo test")
         );
     }
 

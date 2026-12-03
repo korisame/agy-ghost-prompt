@@ -1,7 +1,8 @@
 use crate::ax::{self, AXObserverRef, AXUIElementRef, OwnedAXObserver, Rect};
 use crate::config::{config_path, load_config, save_config, AcceptKey, UserConfig};
 use crate::state::{
-    append_rotated_log, cache_dir, load_state, log_path, pick_suggestion, state_path, GhostState,
+    append_rotated_log, cache_dir, is_generic_window_title, load_state, log_path, normalize_title,
+    pick_suggestion, pick_suggestion_by_conversation_id, state_path, GhostState, SuggestionEntry,
 };
 use crate::stats;
 use objc2::rc::Retained;
@@ -1143,6 +1144,9 @@ struct DaemonState {
     suppress_until: Option<Instant>,
     /// If the user hits Esc during inline mode, stay hidden for that exact typed text until changed.
     inline_dismissed_text: Option<String>,
+    /// Cache of `(normalized_window_title, db_wal_stamp, resolved_conversation_id)` used ONLY
+    /// when `pick_suggestion` misses by title (e.g. manual chat rename or first-turn auto-title).
+    title_conv_cache: Option<(String, crate::hook::DbFileStamp, Option<String>)>,
     last_window_title: String,
     dismissed: HashSet<(u64, String)>,
     shown_batches: HashSet<(u64, String)>,
@@ -1322,8 +1326,19 @@ extern "C" fn event_tap_callback(
             // Only act on non-visible keys when Antigravity is actually active
             if !st.last_window_title.is_empty() {
                 if (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER) && !has_mods {
-                    if let Some(entry) = pick_suggestion(&st.ghost_state, &st.last_window_title) {
-                        st.dismissed.insert((entry.updated_at, entry.text.clone()));
+                    let norm = normalize_title(&st.last_window_title);
+                    let cached_cid = st
+                        .title_conv_cache
+                        .as_ref()
+                        .filter(|(n, _, _)| n == &norm)
+                        .and_then(|(_, _, id)| id.as_deref());
+                    if let Some(entry) = pick_suggestion_with_fallback(
+                        &st.ghost_state,
+                        &st.last_window_title,
+                        cached_cid,
+                    ) {
+                        let key = (entry.updated_at, entry.text.clone());
+                        st.dismissed.insert(key);
                     }
                     st.delete_recheck_deadline = None;
                     st.typing_recheck_deadline = None;
@@ -1524,6 +1539,45 @@ fn ensure_observer_attached(st: &mut DaemonState, pid: i32) {
     }
 }
 
+/// Resolves `window_title` -> `conversation_id` via Antigravity's `conversation_summaries.db`
+/// ONLY when direct title matching misses and suggestions exist, caching by `(normalized_title, db_wal_stamp)`
+/// so repeated AX events perform zero SQLite I/O.
+fn resolve_fallback_conv_id(st: &mut DaemonState, window_title: &str) -> Option<String> {
+    if pick_suggestion(&st.ghost_state, window_title).is_some()
+        || is_generic_window_title(window_title)
+        || (st.ghost_state.by_title.is_empty() && st.ghost_state.latest.is_none())
+    {
+        return None;
+    }
+    let norm = normalize_title(window_title);
+    if norm.is_empty() {
+        return None;
+    }
+    let stamp = crate::hook::conversation_summaries_stamp();
+    if let Some((ref cached_norm, cached_stamp, ref cached_id)) = st.title_conv_cache {
+        if cached_norm == &norm && cached_stamp == stamp {
+            return cached_id.clone();
+        }
+    }
+    match crate::hook::resolve_conversation_id_for_window_title(window_title) {
+        Ok(resolved) => {
+            st.title_conv_cache = Some((norm, stamp, resolved.clone()));
+            resolved
+        }
+        Err(()) => None,
+    }
+}
+
+fn pick_suggestion_with_fallback<'a>(
+    ghost_state: &'a GhostState,
+    window_title: &str,
+    fallback_conv_id: Option<&str>,
+) -> Option<&'a SuggestionEntry> {
+    pick_suggestion(ghost_state, window_title).or_else(|| {
+        fallback_conv_id.and_then(|cid| pick_suggestion_by_conversation_id(ghost_state, cid))
+    })
+}
+
 fn refresh_overlay(mtm: MainThreadMarker) {
     let mut newly_shown = false;
 
@@ -1669,20 +1723,24 @@ fn refresh_overlay(mtm: MainThreadMarker) {
                 && composer.caret_at_end
                 && st.inline_dismissed_text.as_deref() != Some(composer.live_text.as_str())
             {
-                let (chat_suggestions, batch_key, is_test) =
-                    match pick_suggestion(&st.ghost_state, &composer.window_title) {
-                        Some(entry)
-                            if (!composer.is_agent_running || entry.conversation_id == "test")
-                                && !st.dismissed.contains(&(entry.updated_at, entry.text.clone())) =>
-                        {
-                            (
-                                entry.ranked_list(),
-                                (entry.updated_at, entry.text.clone()),
-                                entry.conversation_id == "test",
-                            )
-                        }
-                        _ => (Vec::new(), (0, "history".to_string()), false),
-                    };
+                let fallback_cid = resolve_fallback_conv_id(st, &composer.window_title);
+                let (chat_suggestions, batch_key, is_test) = match pick_suggestion_with_fallback(
+                    &st.ghost_state,
+                    &composer.window_title,
+                    fallback_cid.as_deref(),
+                ) {
+                    Some(entry)
+                        if (!composer.is_agent_running || entry.conversation_id == "test")
+                            && !st.dismissed.contains(&(entry.updated_at, entry.text.clone())) =>
+                    {
+                        (
+                            entry.ranked_list(),
+                            (entry.updated_at, entry.text.clone()),
+                            entry.conversation_id == "test",
+                        )
+                    }
+                    _ => (Vec::new(), (0, "history".to_string()), false),
+                };
 
                 let matches = match_prefix_candidates(
                     &composer.live_text,
@@ -1780,7 +1838,12 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         st.typing_recheck_deadline = None;
         st.inline_dismissed_text = None;
 
-        let Some(entry) = pick_suggestion(&st.ghost_state, &composer.window_title) else {
+        let fallback_cid = resolve_fallback_conv_id(st, &composer.window_title);
+        let Some(entry) = pick_suggestion_with_fallback(
+            &st.ghost_state,
+            &composer.window_title,
+            fallback_cid.as_deref(),
+        ) else {
             st.ui.hide();
             st.active = None;
             return;
@@ -2292,6 +2355,7 @@ pub fn run_daemon() {
             typing_recheck_deadline: None,
             suppress_until: None,
             inline_dismissed_text: None,
+            title_conv_cache: None,
             last_window_title: String::new(),
             dismissed: HashSet::new(),
             shown_batches: HashSet::new(),
@@ -2481,5 +2545,35 @@ mod tests {
         assert!(match_prefix_candidates("Fammi vedere il diff completo", &chat, &history).is_empty());
         assert!(match_prefix_candidates("   ", &chat, &history).is_empty());
         assert!(match_prefix_candidates("fix\nline2", &chat, &history).is_empty());
+    }
+
+    #[test]
+    fn fallback_lookup_recovers_suggestion_after_chat_rename() {
+        let now = crate::state::now_secs();
+        let mut st = GhostState::default();
+        let entry = SuggestionEntry::from_suggestions(
+            vec!["Check the updated release notes".into()],
+            "conv-56c49f".into(),
+            Some("Building AI Follow-Up Prompts".into()),
+            now,
+        )
+        .unwrap();
+        st.by_title
+            .insert("building ai follow-up prompts".into(), entry);
+
+        assert!(pick_suggestion_with_fallback(&st, "Ghost prompt - Outside of...", None).is_none());
+        assert_eq!(
+            pick_suggestion_with_fallback(
+                &st,
+                "Ghost prompt - Outside of...",
+                Some("conv-56c49f")
+            )
+            .map(|e| e.text.as_str()),
+            Some("Check the updated release notes")
+        );
+        assert!(
+            pick_suggestion_with_fallback(&st, "Ghost prompt - Outside of...", Some("conv-other"))
+                .is_none()
+        );
     }
 }

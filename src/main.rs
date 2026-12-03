@@ -50,6 +50,7 @@ fn run_status() {
         cfg.max_chars,
         cfg.disabled_projects
     );
+    let st = state::load_state();
     println!("State file: {}", state::state_path().display());
     if let Some(pid) = ax::any_antigravity_pid() {
         println!("Antigravity PID: {}", pid);
@@ -69,13 +70,31 @@ fn run_status() {
                 c.is_focused,
                 c.is_agent_running
             );
+            if let Some(entry) = state::pick_suggestion(&st, &c.window_title) {
+                println!(
+                    "Matched suggestion (by title): {:?} (conv={})",
+                    entry.text, entry.conversation_id
+                );
+            } else if let Ok(Some(cid)) =
+                hook::resolve_conversation_id_for_window_title(&c.window_title)
+            {
+                if let Some(entry) = state::pick_suggestion_by_conversation_id(&st, &cid) {
+                    println!(
+                        "Matched suggestion (by renamed conversation_id): {:?} (conv={}, saved_title={:?})",
+                        entry.text, entry.conversation_id, entry.window_title
+                    );
+                } else {
+                    println!("Matched suggestion: none (conv={})", cid);
+                }
+            } else {
+                println!("Matched suggestion: none");
+            }
         } else {
             println!("Composer: not found");
         }
     } else {
         println!("Antigravity: not running");
     }
-    let st = state::load_state();
     println!("Saved suggestions by_title: {}", st.by_title.len());
     if let Some(latest) = st.latest {
         println!(
