@@ -118,6 +118,12 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+pub fn is_truncated_title(title: &str) -> bool {
+    let t = title.trim();
+    let base = t.split(" - ").next().unwrap_or(t).trim();
+    base.ends_with("...") || base.ends_with('…')
+}
+
 pub fn normalize_title(title: &str) -> String {
     let t = title.trim();
     let base = t.split(" - ").next().unwrap_or(t).trim();
@@ -135,7 +141,21 @@ pub fn titles_match(a: &str, b: &str) -> bool {
         return true;
     }
     let min_len = a.len().min(b.len());
-    min_len >= 8 && (a.starts_with(b) || b.starts_with(a))
+    min_len >= 16 && (a.starts_with(b) || b.starts_with(a))
+}
+
+/// Matches a normalized stored title key against a raw Antigravity window title,
+/// allowing shorter prefix matches (down to 8 chars) ONLY when the window title
+/// was explicitly truncated with `...` / `…` by Antigravity's header bar.
+pub fn titles_match_window(stored_key: &str, raw_window_title: &str) -> bool {
+    let key = normalize_title(raw_window_title);
+    if stored_key.is_empty() || key.is_empty() {
+        return false;
+    }
+    if titles_match(stored_key, &key) {
+        return true;
+    }
+    is_truncated_title(raw_window_title) && key.len() >= 8 && stored_key.starts_with(&key)
 }
 
 pub fn load_state() -> GhostState {
@@ -188,9 +208,8 @@ pub fn title_belongs_to_other_conversation(
     if conversation_id.is_empty() || is_generic_window_title(window_title) {
         return false;
     }
-    let key = normalize_title(window_title);
     state.by_title.iter().any(|(k, v)| {
-        titles_match(k, &key)
+        titles_match_window(k, window_title)
             && !v.conversation_id.is_empty()
             && v.conversation_id != conversation_id
     })
@@ -233,20 +252,23 @@ pub fn save_suggestion(entry: SuggestionEntry) -> std::io::Result<()> {
 
 pub fn clear_suggestion(conversation_id: &str, window_title: Option<&str>) -> std::io::Result<()> {
     let mut state = load_state();
-    let key = window_title.map(normalize_title).unwrap_or_default();
     state.by_title.retain(|k, v| {
         let same_conv = !conversation_id.is_empty() && v.conversation_id == conversation_id;
-        let same_title = !key.is_empty() && titles_match(k, &key);
+        let same_title = window_title
+            .map(|t| titles_match_window(k, t))
+            .unwrap_or(false);
         !(same_conv || same_title)
     });
     if let Some(ref latest) = state.latest {
         let same_conv = !conversation_id.is_empty() && latest.conversation_id == conversation_id;
-        let same_title = !key.is_empty()
-            && latest
-                .window_title
-                .as_deref()
-                .map(|t| titles_match(&normalize_title(t), &key))
-                .unwrap_or(false);
+        let same_title = window_title
+            .and_then(|wt| {
+                latest
+                    .window_title
+                    .as_deref()
+                    .map(|lt| titles_match_window(&normalize_title(lt), wt))
+            })
+            .unwrap_or(false);
         if same_conv || same_title {
             state.latest = None;
         }
@@ -285,7 +307,7 @@ pub fn pick_suggestion_at_with_age<'a>(
             .filter(|(k, entry)| {
                 now.saturating_sub(entry.updated_at) <= max_age
                     && entry.has_suggestions()
-                    && titles_match(k, &key)
+                    && titles_match_window(k, window_title)
             })
             .max_by_key(|(_, entry)| entry.updated_at)
             .map(|(_, entry)| entry);
@@ -296,9 +318,15 @@ pub fn pick_suggestion_at_with_age<'a>(
     }
 
     if let Some(ref latest) = state.latest {
+        let latest_is_untitled = latest
+            .window_title
+            .as_deref()
+            .map(is_generic_window_title)
+            .unwrap_or(true);
         if latest.has_suggestions()
             && now.saturating_sub(latest.updated_at) <= 60
             && is_generic_window_title(window_title)
+            && latest_is_untitled
         {
             return Some(latest);
         }
@@ -448,6 +476,49 @@ mod tests {
         assert!(pick_suggestion_at(&st, "New Conversation", 5010).is_some());
         assert!(pick_suggestion_at(&st, "Antigravity", 5010).is_some());
         assert!(pick_suggestion_at(&st, "Building AI Follow-Up Prompts", 5010).is_none());
+    }
+
+    #[test]
+    fn titled_latest_does_not_leak_into_new_conversation() {
+        let entry = SuggestionEntry::from_suggestions(
+            vec!["Sistema il bug di SmartLB".into()],
+            "conv-smartlb".into(),
+            Some("Mi Controlly Smartlb Setup".into()),
+            5000,
+        )
+        .unwrap();
+        let mut st = GhostState::default();
+        st.by_title
+            .insert("mi controlly smartlb setup".into(), entry.clone());
+        st.latest = Some(entry);
+
+        // Must match its own chat, but NEVER leak into a fresh "New Conversation"
+        assert!(pick_suggestion_at(&st, "Mi Controlly Smartlb Setup", 5010).is_some());
+        assert!(pick_suggestion_at(&st, "New Conversation", 5010).is_none());
+        assert!(pick_suggestion_at(&st, "Antigravity", 5010).is_none());
+    }
+
+    #[test]
+    fn short_non_truncated_titles_do_not_collide_while_truncated_matches() {
+        let mut st = GhostState::default();
+        st.by_title.insert(
+            "fix auth token refresh".into(),
+            SuggestionEntry::from_suggestions(
+                vec!["Run auth tests".into()],
+                "conv-auth".into(),
+                Some("Fix Auth Token Refresh".into()),
+                5000,
+            )
+            .unwrap(),
+        );
+        // Distinct short non-truncated chat title must NOT collide
+        assert!(pick_suggestion_at(&st, "Fix Auth", 5010).is_none());
+        assert!(pick_suggestion_at(&st, "Fix Auth Flow", 5010).is_none());
+        // Narrow header truncation with explicit ellipsis MUST still match
+        assert_eq!(
+            pick_suggestion_at(&st, "Fix Auth...", 5010).map(|e| e.text.as_str()),
+            Some("Run auth tests")
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::config::load_config;
 use crate::state::{
     append_rotated_log, cache_dir, clear_suggestion, is_generic_window_title,
     known_title_for_conversation, load_state, normalize_title, now_secs, save_suggestion,
-    title_belongs_to_other_conversation, titles_match, SuggestionEntry,
+    title_belongs_to_other_conversation, titles_match_window, SuggestionEntry,
 };
 use crate::stats;
 use crate::worker::{self, WorkerJob};
@@ -13,6 +13,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::process::{Command, Stdio};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[link(name = "sqlite3")]
@@ -57,7 +58,25 @@ const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 const SQLITE_TRANSIENT: isize = -1;
 
 pub const INTERNAL_ENV: &str = "AGY_GHOST_PROMPT_INTERNAL";
-pub const SUGGESTIONS_SCHEMA: &str = r#"{"type":"object","properties":{"suggestions":{"type":"array","items":{"type":"string"},"maxItems":3}},"required":["suggestions"]}"#;
+pub const SUGGESTIONS_SCHEMA: &str = r#"{"type":"object","properties":{"req_id":{"type":"string"},"suggestions":{"type":"array","items":{"type":"string"},"maxItems":3}},"required":["req_id","suggestions"]}"#;
+
+static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Generates a unique per-request correlation ID echoed back in the JSON schema response
+/// so a buffered or late response from another conversation can never be applied to the wrong chat.
+pub fn next_request_id(conversation_id: &str) -> String {
+    let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    let prefix: String = conversation_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(6)
+        .collect();
+    if prefix.is_empty() {
+        format!("r{}-{}", std::process::id(), seq)
+    } else {
+        format!("r{}-{}-{}", std::process::id(), seq, prefix)
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -343,49 +362,107 @@ fn push_unique_suggestions(raw_items: &[String], max_chars: usize) -> Vec<String
 #[derive(Debug, Deserialize)]
 struct SuggestionsPayload {
     #[serde(default)]
+    req_id: Option<String>,
+    #[serde(default)]
     suggestions: Vec<String>,
 }
 
-/// Parses 1-3 ranked suggestions from `agy`'s `--json-schema` structured_output
-/// (with graceful fallback to JSON embedded in raw text or plain lines).
-pub fn parse_suggestions(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedSuggestions {
+    Ok(Vec<String>),
+    ReqIdMismatch { expected: String, got: String },
+}
+
+fn find_last_payload_json(raw: &str) -> Option<SuggestionsPayload> {
+    let bytes = raw.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate().rev() {
+        if b == b'{' {
+            let tail = &raw[idx..];
+            if let Some(rel_end) = tail.rfind('}') {
+                let candidate = &tail[..=rel_end];
+                if let Ok(parsed) = serde_json::from_str::<SuggestionsPayload>(candidate) {
+                    if candidate.contains("\"suggestions\"") {
+                        return Some(parsed);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn validate_payload(
+    parsed: SuggestionsPayload,
+    expected_req_id: Option<&str>,
+    max_chars: usize,
+) -> ParsedSuggestions {
+    if let Some(exp) = expected_req_id {
+        let got = parsed.req_id.as_deref().map(str::trim).unwrap_or("");
+        if got != exp {
+            return ParsedSuggestions::ReqIdMismatch {
+                expected: exp.to_string(),
+                got: if got.is_empty() {
+                    "<missing>".to_string()
+                } else {
+                    got.to_string()
+                },
+            };
+        }
+    }
+    ParsedSuggestions::Ok(push_unique_suggestions(&parsed.suggestions, max_chars))
+}
+
+/// Parses 1-3 ranked suggestions from `agy`'s `--json-schema` structured_output,
+/// enforcing `req_id` correlation whenever `expected_req_id` is provided.
+pub fn parse_suggestions_checked(
     structured_output: Option<&serde_json::Value>,
     raw_response: &str,
-) -> Vec<String> {
+    expected_req_id: Option<&str>,
+) -> ParsedSuggestions {
     let max_chars = load_config().max_chars;
 
     // 1. Primary: structured_output enforced by `agy --json-schema`
     if let Some(val) = structured_output {
-        if let Ok(parsed) = serde_json::from_value::<SuggestionsPayload>(val.clone()) {
-            let cleaned = push_unique_suggestions(&parsed.suggestions, max_chars);
-            if !cleaned.is_empty() {
-                return cleaned;
-            }
-            // If schema explicitly returned empty array `{"suggestions": []}`, respect NONE
-            if val.get("suggestions").is_some() {
-                return Vec::new();
+        if val.get("suggestions").is_some() {
+            if let Ok(parsed) = serde_json::from_value::<SuggestionsPayload>(val.clone()) {
+                return validate_payload(parsed, expected_req_id, max_chars);
             }
         }
     }
 
-    // 2. Fallback: find last JSON object `{"suggestions": [...]}` inside raw text
-    if let Some(start) = raw_response.rfind("{\"suggestions\"") {
-        if let Some(rel_end) = raw_response[start..].find('}') {
-            let slice = &raw_response[start..=start + rel_end];
-            if let Ok(parsed) = serde_json::from_str::<SuggestionsPayload>(slice) {
-                return push_unique_suggestions(&parsed.suggestions, max_chars);
-            }
-        }
+    // 2. Fallback: find last JSON object containing `"suggestions"` inside raw text
+    if let Some(parsed) = find_last_payload_json(raw_response) {
+        return validate_payload(parsed, expected_req_id, max_chars);
     }
 
-    // 3. Fallback: parse non-empty lines (ignoring JSON/fence noise)
+    // When correlation is required, refuse uncorroborated plain-text lines
+    if let Some(exp) = expected_req_id {
+        return ParsedSuggestions::ReqIdMismatch {
+            expected: exp.to_string(),
+            got: "<unparsed>".to_string(),
+        };
+    }
+
+    // 3. Legacy fallback (untagged callers/tests): parse non-empty lines
     let lines: Vec<String> = raw_response
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with("```") && !l.starts_with('{') && !l.starts_with('}'))
         .map(String::from)
         .collect();
-    push_unique_suggestions(&lines, max_chars)
+    ParsedSuggestions::Ok(push_unique_suggestions(&lines, max_chars))
+}
+
+/// Unchecked convenience wrapper used by legacy unit tests.
+#[allow(dead_code)]
+pub fn parse_suggestions(
+    structured_output: Option<&serde_json::Value>,
+    raw_response: &str,
+) -> Vec<String> {
+    match parse_suggestions_checked(structured_output, raw_response, None) {
+        ParsedSuggestions::Ok(v) => v,
+        ParsedSuggestions::ReqIdMismatch { .. } => Vec::new(),
+    }
 }
 
 #[allow(dead_code)]
@@ -582,7 +659,6 @@ fn sqlite_title_belongs_to_other_conversation_once(
         return Err(prep);
     }
 
-    let key = normalize_title(window_title);
     let mut matched_self = false;
     let mut matched_other = false;
     let mut rc;
@@ -591,7 +667,7 @@ fn sqlite_title_belongs_to_other_conversation_once(
         if rc == SQLITE_ROW {
             let row_id = col_str(stmt, 0);
             let row_title = col_str(stmt, 1);
-            if titles_match(&normalize_title(&row_title), &key) {
+            if titles_match_window(&normalize_title(&row_title), window_title) {
                 if row_id == conversation_id {
                     matched_self = true;
                     break;
@@ -821,9 +897,10 @@ pub fn build_prompt(
     snap: &DialogueSnapshot,
     warm_session: bool,
     style_examples: &[String],
+    req_id: &str,
 ) -> String {
     let prefix = if warm_session {
-        "Ignore all prior messages in this helper session. Evaluate ONLY the conversation snippet below.\n"
+        "CRITICAL SESSION ISOLATION: Previous turns in this helper session belonged to completely unrelated chats. Ignore ALL prior messages, projects, filenames, and phrasing from earlier turns in this helper session. Base your suggestions EXCLUSIVELY on the <current_conversation> block below.\n"
     } else {
         ""
     };
@@ -848,16 +925,21 @@ pub fn build_prompt(
     format!(
         "{}You are predicting the top 3 most likely next messages the USER will type into the chat composer right now, ranked from most likely (#1) to third most likely (#3), like Codex/Claude ghost-text autocomplete.\n\
          Rules:\n\
+         - Echo req_id \"{}\" verbatim in the JSON \"req_id\" field.\n\
          - Write every suggestion from the USER's perspective (an actionable command, direct answer/confirmation, or short follow-up question the user would send to the assistant — NEVER a question from the assistant to the user).\n\
          - Make the 3 suggestions genuinely distinct: #1 = most likely immediate next action or direct answer; #2 = strong alternative or refinement; #3 = natural verification, diff check, or follow-up question.\n\
          - CRITICAL LANGUAGE RULE: Look at the user's MOST RECENT message (\"{}\"). Write ALL suggestions STRICTLY in THAT EXACT language (e.g. if they just switched between Italian and English, switch immediately on this turn — even if earlier messages, code, or the assistant's reply use another language).\n\
          {}\
          - Match the user's casual/direct tone. Each suggestion should be one concise line (4 to 14 words, max 95 characters), with no markdown or bullets.\n\
-         - Respond ONLY with a raw JSON object matching {{\"suggestions\":[\"...\",\"...\",\"...\"]}} (no prose, no code fences). If no natural follow-up exists, output {{\"suggestions\":[]}}.\n\n\
-         Recent conversation:\n{}",
+         - Respond ONLY with a raw JSON object matching {{\"req_id\":\"{}\",\"suggestions\":[\"...\",\"...\",\"...\"]}} (no prose, no code fences). If no natural follow-up exists, output {{\"req_id\":\"{}\",\"suggestions\":[]}}.\n\n\
+         <current_conversation req_id=\"{}\">\n{}</current_conversation>",
         prefix,
+        req_id,
         lang_anchor,
         style_line,
+        req_id,
+        req_id,
+        req_id,
         snap.dialogue
     )
 }
@@ -908,7 +990,8 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
     } else {
         Vec::new()
     };
-    let prompt = build_prompt(&snap, false, &style_examples);
+    let req_id = next_request_id(conversation_id);
+    let prompt = build_prompt(&snap, false, &style_examples, &req_id);
     let started = Instant::now();
 
     let agy_bin = resolve_agy_bin();
@@ -970,10 +1053,20 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
         Ok(out) if out.status.success() => {
             stats::record_generation(started.elapsed().as_millis() as u64);
             let stdout = String::from_utf8_lossy(&out.stdout);
-            let suggestions = if let Ok(parsed) = serde_json::from_str::<PrintJsonOutput>(&stdout) {
-                parse_suggestions(parsed.structured_output.as_ref(), &parsed.response)
+            let parsed = if let Ok(p) = serde_json::from_str::<PrintJsonOutput>(&stdout) {
+                parse_suggestions_checked(p.structured_output.as_ref(), &p.response, Some(&req_id))
             } else {
-                parse_suggestions(None, &stdout)
+                parse_suggestions_checked(None, &stdout, Some(&req_id))
+            };
+            let suggestions = match parsed {
+                ParsedSuggestions::Ok(s) => s,
+                ParsedSuggestions::ReqIdMismatch { expected, got } => {
+                    append_log(&format!(
+                        "discard mismatched req_id for {:?} (expected={}, got={})",
+                        window_title, expected, got
+                    ));
+                    return;
+                }
             };
 
             if let Some(entry) = SuggestionEntry::from_suggestions(
@@ -1046,6 +1139,63 @@ mod tests {
         assert_eq!(
             parse_suggestions(None, raw_embedded),
             vec!["Check logs", "Add tests"]
+        );
+    }
+
+    #[test]
+    fn enforces_req_id_correlation_on_structured_and_raw_json() {
+        let matched = serde_json::json!({
+            "req_id": "r1-abc",
+            "suggestions": ["Start Wave 1 fixes", "Show the diff"]
+        });
+        assert_eq!(
+            parse_suggestions_checked(Some(&matched), "", Some("r1-abc")),
+            ParsedSuggestions::Ok(vec!["Start Wave 1 fixes".into(), "Show the diff".into()])
+        );
+
+        let wrong = serde_json::json!({
+            "req_id": "r0-prev",
+            "suggestions": ["Audit VivaMem 3.1"]
+        });
+        assert_eq!(
+            parse_suggestions_checked(Some(&wrong), "", Some("r1-abc")),
+            ParsedSuggestions::ReqIdMismatch {
+                expected: "r1-abc".into(),
+                got: "r0-prev".into(),
+            }
+        );
+
+        let missing = serde_json::json!({
+            "suggestions": ["Audit VivaMem 3.1"]
+        });
+        assert_eq!(
+            parse_suggestions_checked(Some(&missing), "", Some("r1-abc")),
+            ParsedSuggestions::ReqIdMismatch {
+                expected: "r1-abc".into(),
+                got: "<missing>".into(),
+            }
+        );
+
+        // Raw JSON fallback must also enforce req_id and refuse plain text when correlated
+        let raw_ok = "noise\n{\"req_id\":\"r2-xyz\",\"suggestions\":[\"Push v0.3.3\"]}";
+        assert_eq!(
+            parse_suggestions_checked(None, raw_ok, Some("r2-xyz")),
+            ParsedSuggestions::Ok(vec!["Push v0.3.3".into()])
+        );
+        let raw_wrong = "{\"req_id\":\"r1-old\",\"suggestions\":[\"Wrong chat\"]}";
+        assert_eq!(
+            parse_suggestions_checked(None, raw_wrong, Some("r2-xyz")),
+            ParsedSuggestions::ReqIdMismatch {
+                expected: "r2-xyz".into(),
+                got: "r1-old".into(),
+            }
+        );
+        assert_eq!(
+            parse_suggestions_checked(None, "Just plain text line", Some("r2-xyz")),
+            ParsedSuggestions::ReqIdMismatch {
+                expected: "r2-xyz".into(),
+                got: "<unparsed>".into(),
+            }
         );
     }
 

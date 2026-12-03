@@ -1,8 +1,8 @@
 use crate::config::load_config;
 use crate::hook::{
-    append_log, build_prompt, extract_recent_dialogue, finalize_window_title, parse_suggestions,
-    resolve_agy_bin, resolve_conversation_meta_with_rpc, TitleResolution, INTERNAL_ENV,
-    SUGGESTIONS_SCHEMA,
+    append_log, build_prompt, extract_recent_dialogue, finalize_window_title, next_request_id,
+    parse_suggestions_checked, resolve_agy_bin, resolve_conversation_meta_with_rpc,
+    ParsedSuggestions, TitleResolution, INTERNAL_ENV, SUGGESTIONS_SCHEMA,
 };
 use crate::state::{cache_dir, clear_suggestion, now_secs, save_suggestion, SuggestionEntry};
 use crate::stats;
@@ -16,7 +16,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-const MAX_TURNS_PER_SESSION: usize = 20;
+const MAX_TURNS_PER_SESSION: usize = 12;
 const ASK_TIMEOUT_SECS: u64 = 25;
 const PREWARM_TIMEOUT_SECS: u64 = 15;
 /// Keep warm `agy` process alive for 60 minutes during active work (sleep/wake recycles proactively).
@@ -164,6 +164,26 @@ fn read_line_with_timeout(
     }
 }
 
+/// Returns `true` if unread bytes (or EOF/error) are already pending on `fd` or inside `buf`.
+/// Before sending a new turn on a warm stream-json pipe, stdout MUST be completely quiet;
+/// any pre-existing data proves the child is out of sync (e.g. a late response from a prior turn).
+fn has_pending_pipe_activity(fd: RawFd, buf: &[u8]) -> bool {
+    if !buf.is_empty() {
+        return true;
+    }
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+    {
+        return true;
+    }
+    false
+}
+
 struct WarmAgy {
     child: Child,
     stdin: ChildStdin,
@@ -172,6 +192,9 @@ struct WarmAgy {
     turns: usize,
     model: String,
     last_used_epoch: u64,
+    /// Set to `true` before writing any request and cleared ONLY after a matching
+    /// `req_id` `SUCCESS` result is read cleanly. A poisoned child is NEVER reused.
+    poisoned: bool,
 }
 
 impl WarmAgy {
@@ -208,13 +231,15 @@ impl WarmAgy {
             turns: 0,
             model: model.clone(),
             last_used_epoch: now_secs(),
+            poisoned: false,
         };
 
         if prewarm {
             // Pre-warm runtime + prompt cache on startup so first real turn is ~1.5-2s,
             // with a hard timeout so offline boot/wake never stalls the worker socket.
             if w.ask_with_timeout(
-                "Reply ONLY with raw JSON: {\"suggestions\":[]}",
+                "Reply ONLY with raw JSON: {\"req_id\":\"prewarm\",\"suggestions\":[]}",
+                "prewarm",
                 Duration::from_secs(PREWARM_TIMEOUT_SECS),
             )
             .is_none()
@@ -233,20 +258,34 @@ impl WarmAgy {
     }
 
     fn is_stale(&self, target_model: &str, now: u64) -> bool {
-        self.turns >= MAX_TURNS_PER_SESSION
+        self.poisoned
+            || has_pending_pipe_activity(self.stdout.as_raw_fd(), &self.read_buf)
+            || self.turns >= MAX_TURNS_PER_SESSION
             || self.model != target_model
             || now.saturating_sub(self.last_used_epoch) >= MAX_IDLE_SECS
     }
 
-    fn ask(&mut self, prompt: &str) -> Option<(Option<serde_json::Value>, String)> {
-        self.ask_with_timeout(prompt, Duration::from_secs(ASK_TIMEOUT_SECS))
+    fn ask(&mut self, prompt: &str, req_id: &str) -> Option<Vec<String>> {
+        self.ask_with_timeout(prompt, req_id, Duration::from_secs(ASK_TIMEOUT_SECS))
     }
 
     fn ask_with_timeout(
         &mut self,
         prompt: &str,
+        expected_req_id: &str,
         timeout: Duration,
-    ) -> Option<(Option<serde_json::Value>, String)> {
+    ) -> Option<Vec<String>> {
+        let fd = self.stdout.as_raw_fd();
+        if self.poisoned || has_pending_pipe_activity(fd, &self.read_buf) {
+            append_log("warm worker pipe out of sync before ask; marking poisoned");
+            self.poisoned = true;
+            return None;
+        }
+
+        // Poison proactively before writing: any early return (timeout, EOF, error, req_id mismatch)
+        // guarantees this child is killed instead of leaking its late response to the next chat.
+        self.poisoned = true;
+
         let payload = serde_json::json!({
             "event": "user",
             "message": { "content": prompt }
@@ -258,7 +297,6 @@ impl WarmAgy {
         }
 
         let deadline = Instant::now() + timeout;
-        let fd = self.stdout.as_raw_fd();
         loop {
             match read_line_with_timeout(fd, &mut self.read_buf, deadline) {
                 Ok(Some(line)) => {
@@ -266,13 +304,33 @@ impl WarmAgy {
                         continue;
                     };
                     if env.event == "result" {
-                        self.turns += 1;
-                        self.last_used_epoch = now_secs();
                         let res = env.result?;
-                        if res.status == "SUCCESS" {
-                            return Some((res.structured_output, res.response));
+                        if res.status != "SUCCESS" {
+                            append_log(&format!(
+                                "warm worker returned non-SUCCESS status {:?}; recycling",
+                                res.status
+                            ));
+                            return None;
                         }
-                        return None;
+                        match parse_suggestions_checked(
+                            res.structured_output.as_ref(),
+                            &res.response,
+                            Some(expected_req_id),
+                        ) {
+                            ParsedSuggestions::Ok(suggestions) => {
+                                self.turns += 1;
+                                self.last_used_epoch = now_secs();
+                                self.poisoned = false;
+                                return Some(suggestions);
+                            }
+                            ParsedSuggestions::ReqIdMismatch { expected, got } => {
+                                append_log(&format!(
+                                    "warm worker req_id mismatch (expected={}, got={}); dropping poisoned worker",
+                                    expected, got
+                                ));
+                                return None;
+                            }
+                        }
                     }
                 }
                 Ok(None) => return None, // EOF / child exited
@@ -345,7 +403,8 @@ fn process_job(warm: &mut Option<WarmAgy>, job: &WorkerJob) {
     } else {
         Vec::new()
     };
-    let prompt = build_prompt(&snap, true, &style_examples);
+    let req_id = next_request_id(&job.conversation_id);
+    let prompt = build_prompt(&snap, true, &style_examples, &req_id);
     let now = now_secs();
     let started = Instant::now();
 
@@ -362,16 +421,23 @@ fn process_job(warm: &mut Option<WarmAgy>, job: &WorkerJob) {
                 ));
             }
         }
+        drop(warm.take());
         *warm = WarmAgy::spawn(false);
     }
 
-    let mut resp = warm.as_mut().and_then(|w| w.ask(&prompt));
-    if resp.is_none() {
-        append_log("warm worker respawning after timeout/error/EOF");
+    let mut suggestions_opt = warm.as_mut().and_then(|w| w.ask(&prompt, &req_id));
+    if suggestions_opt.is_none() {
+        drop(warm.take());
+        append_log("warm worker respawning after timeout/error/mismatch/EOF");
         *warm = WarmAgy::spawn(false);
-        resp = warm.as_mut().and_then(|w| w.ask(&prompt));
+        suggestions_opt = warm.as_mut().and_then(|w| w.ask(&prompt, &req_id));
     }
-    if resp.is_some() {
+    if suggestions_opt.is_none() || warm.as_ref().is_some_and(|w| w.poisoned) {
+        // CRITICAL: always kill & drop any child whose retry timed out or failed so its late
+        // stdout `result` event can NEVER be read by the next conversation's job.
+        drop(warm.take());
+    }
+    if suggestions_opt.is_some() {
         stats::record_generation(started.elapsed().as_millis() as u64);
     }
 
@@ -417,12 +483,14 @@ fn process_job(warm: &mut Option<WarmAgy>, job: &WorkerJob) {
         }
     }
 
-    let Some((structured, raw)) = resp else {
-        append_log(&format!("warm worker failed for {:?}", window_title));
+    let Some(suggestions) = suggestions_opt else {
+        append_log(&format!(
+            "warm worker failed for {:?} (req_id={})",
+            window_title, req_id
+        ));
         return;
     };
 
-    let suggestions = parse_suggestions(structured.as_ref(), &raw);
     if let Some(entry) = SuggestionEntry::from_suggestions(
         suggestions.clone(),
         job.conversation_id.clone(),
@@ -433,8 +501,9 @@ fn process_job(warm: &mut Option<WarmAgy>, job: &WorkerJob) {
             append_log(&format!("save_suggestion error: {}", e));
         } else {
             append_log(&format!(
-                "saved {} suggestion(s) [warm] ({:?}): {:?}",
+                "saved {} suggestion(s) [warm req={}] ({:?}): {:?}",
                 suggestions.len(),
+                req_id,
                 window_title,
                 suggestions
             ));
@@ -442,9 +511,8 @@ fn process_job(warm: &mut Option<WarmAgy>, job: &WorkerJob) {
     } else {
         let _ = clear_suggestion(&job.conversation_id, window_title.as_deref());
         append_log(&format!(
-            "cleared/no suggestions [warm] for {:?} (raw: {:?})",
-            window_title,
-            raw.trim()
+            "cleared/no suggestions [warm req={}] for {:?}",
+            req_id, window_title
         ));
     }
 }
@@ -489,12 +557,19 @@ pub fn start_worker_thread() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn read_line_with_timeout_handles_buffered_lines_timeout_and_eof() {
+    fn cloexec_pipe() -> (RawFd, RawFd) {
         let mut fds = [0 as libc::c_int; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let rfd = fds[0];
-        let wfd = fds[1];
+        unsafe {
+            libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        (fds[0], fds[1])
+    }
+
+    #[test]
+    fn read_line_with_timeout_handles_buffered_lines_timeout_and_eof() {
+        let (rfd, wfd) = cloexec_pipe();
 
         let payload = b"first line\nsecond line\n";
         let written = unsafe {
@@ -523,5 +598,91 @@ mod tests {
         let eof_deadline = Instant::now() + Duration::from_secs(1);
         assert_eq!(read_line_with_timeout(rfd, &mut buf, eof_deadline).unwrap(), None);
         unsafe { libc::close(rfd) };
+    }
+
+    #[test]
+    fn detects_pending_pipe_activity_before_ask() {
+        let (rfd, wfd) = cloexec_pipe();
+
+        let mut buf = Vec::new();
+        assert!(!has_pending_pipe_activity(rfd, &buf));
+
+        // Buffered bytes in user-space read_buf
+        buf.extend_from_slice(b"stale");
+        assert!(has_pending_pipe_activity(rfd, &buf));
+        buf.clear();
+        assert!(!has_pending_pipe_activity(rfd, &buf));
+
+        // Unread bytes waiting in OS kernel pipe (simulating a late response from prior timed-out turn)
+        let msg = b"{\"event\":\"result\"}\n";
+        unsafe { libc::write(wfd, msg.as_ptr() as *const libc::c_void, msg.len()) };
+        assert!(has_pending_pipe_activity(rfd, &buf));
+
+        // Drain pipe -> quiet again
+        let mut sink = [0u8; 64];
+        unsafe { libc::read(rfd, sink.as_mut_ptr() as *mut libc::c_void, sink.len()) };
+        assert!(!has_pending_pipe_activity(rfd, &buf));
+
+        // Closed writer (EOF/POLLHUP) must also report activity so dead child is recycled
+        unsafe { libc::close(wfd) };
+        assert!(has_pending_pipe_activity(rfd, &buf));
+        unsafe { libc::close(rfd) };
+    }
+
+    fn spawn_fake_warm_worker(shell_script: &str) -> WarmAgy {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", shell_script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        WarmAgy {
+            child,
+            stdin,
+            stdout,
+            read_buf: Vec::with_capacity(4096),
+            turns: 0,
+            model: "test-model".to_string(),
+            last_used_epoch: now_secs(),
+            poisoned: false,
+        }
+    }
+
+    #[test]
+    fn timeout_poisons_worker_and_blocks_late_buffered_cross_session_leak() {
+        // Fake child waits 250ms before replying with req-A's result
+        let mut w = spawn_fake_warm_worker(
+            r#"read line; sleep 0.25; printf '{"event":"result","result":{"status":"SUCCESS","response":"","structured_output":{"req_id":"req-A","suggestions":["VivaMem 3.1 audit"]}}}\n'; sleep 5"#,
+        );
+
+        // Turn 1 times out at 80ms -> must return None and leave worker poisoned
+        let r1 = w.ask_with_timeout("prompt A", "req-A", Duration::from_millis(80));
+        assert!(r1.is_none());
+        assert!(w.poisoned);
+        assert!(w.is_stale("test-model", now_secs()));
+
+        // Wait for the late req-A response to land in stdout kernel pipe
+        std::thread::sleep(Duration::from_millis(320));
+        assert!(has_pending_pipe_activity(w.stdout.as_raw_fd(), &w.read_buf));
+
+        // Even if someone tried asking req-B on the same worker, it MUST refuse instead of
+        // returning req-A's buffered suggestion!
+        let r2 = w.ask_with_timeout("prompt B", "req-B", Duration::from_millis(500));
+        assert!(r2.is_none());
+        assert!(w.poisoned);
+    }
+
+    #[test]
+    fn req_id_mismatch_from_worker_poisons_and_rejects_response() {
+        let mut w = spawn_fake_warm_worker(
+            r#"read line; printf '{"event":"result","result":{"status":"SUCCESS","response":"","structured_output":{"req_id":"req-WRONG","suggestions":["Wrong session prompt"]}}}\n'; sleep 2"#,
+        );
+        let res = w.ask_with_timeout("prompt B", "req-B", Duration::from_secs(2));
+        assert!(res.is_none());
+        assert!(w.poisoned);
+        assert!(w.is_stale("test-model", now_secs()));
     }
 }
