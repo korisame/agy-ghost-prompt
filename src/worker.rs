@@ -25,8 +25,11 @@ use std::time::{Duration, Instant};
 
 const WORKER_POOL_SIZE: usize = 2;
 const MAX_TURNS_PER_SESSION: usize = 12;
-const ASK_TIMEOUT_SECS: u64 = 15;
-const PREWARM_TIMEOUT_SECS: u64 = 15;
+/// Warm stream-json turns typically complete in 3-7s (p95 ~13.5s); cold spawns include
+/// Node/`agy` CLI startup + TLS handshake (13-20s) and need a larger first-turn budget.
+const WARM_ASK_TIMEOUT_SECS: u64 = 20;
+const COLD_ASK_TIMEOUT_SECS: u64 = 30;
+const PREWARM_TIMEOUT_SECS: u64 = 25;
 const CANCEL_POLL_SLICE_MS: u64 = 150;
 /// Keep warm `agy` process alive for 60 minutes during active work (sleep/wake recycles proactively).
 const MAX_IDLE_SECS: u64 = 3600;
@@ -86,9 +89,19 @@ struct QueueState {
     /// so superseded in-flight requests abort promptly instead of wasting 15-30s on stale turns.
     generations: HashMap<String, u64>,
     recycle_epoch: u64,
+    /// Tracks which worker slots are currently idle with an already-warm `agy` process so single
+    /// jobs ALWAYS route to a warm slot instead of waking a cold slot unnecessarily.
+    slot_warm: [bool; WORKER_POOL_SIZE],
+    slot_busy: [bool; WORKER_POOL_SIZE],
 }
 
 impl QueueState {
+    fn should_yield_to_warm_slot(&self, slot: usize, has_warm: bool) -> bool {
+        if has_warm || self.pending.len() != 1 {
+            return false;
+        }
+        (0..WORKER_POOL_SIZE).any(|other| other != slot && self.slot_warm[other] && !self.slot_busy[other])
+    }
     fn bump_gen(&mut self, conversation_id: &str) -> u64 {
         if conversation_id.is_empty() {
             return 0;
@@ -164,7 +177,8 @@ impl SharedQueue {
     fn enqueue(&self, job: WorkerJob) {
         if let Ok(mut st) = self.state.lock() {
             st.enqueue(job);
-            self.cv.notify_one();
+            // Wake all idle workers so an already-warm slot can always claim single jobs first
+            self.cv.notify_all();
         }
     }
 
@@ -195,17 +209,24 @@ impl SharedQueue {
             .unwrap_or(false)
     }
 
-    /// Blocks with 0.0% CPU on the condition variable until either a job arrives or
-    /// `recycle_epoch` advances past `seen_recycle`.
-    fn wait_next(&self, seen_recycle: &mut u64) -> Option<QueuedJob> {
+    /// Blocks with 0.0% CPU on the condition variable until either a job arrives (preferring an
+    /// already-warm idle slot over a cold slot) or `recycle_epoch` advances past `seen_recycle`.
+    fn wait_next(&self, slot: usize, has_warm: bool, seen_recycle: &mut u64) -> Option<QueuedJob> {
         let mut st = self.state.lock().ok()?;
+        st.slot_busy[slot] = false;
+        st.slot_warm[slot] = has_warm;
         loop {
             if st.recycle_epoch != *seen_recycle {
                 *seen_recycle = st.recycle_epoch;
+                st.slot_busy[slot] = true;
+                st.slot_warm[slot] = false;
                 return None; // signal caller to recycle its warm child
             }
-            if let Some(item) = st.pending.pop_front() {
-                return Some(item);
+            if !st.pending.is_empty() && !st.should_yield_to_warm_slot(slot, has_warm) {
+                if let Some(item) = st.pending.pop_front() {
+                    st.slot_busy[slot] = true;
+                    return Some(item);
+                }
             }
             st = self.cv.wait(st).ok()?;
         }
@@ -458,6 +479,14 @@ impl WarmAgy {
             || now.saturating_sub(self.last_used_epoch) >= MAX_IDLE_SECS
     }
 
+    fn ask_timeout(&self) -> Duration {
+        if self.turns == 0 {
+            Duration::from_secs(COLD_ASK_TIMEOUT_SECS)
+        } else {
+            Duration::from_secs(WARM_ASK_TIMEOUT_SECS)
+        }
+    }
+
     #[allow(dead_code)]
     fn ask_with_timeout(
         &mut self,
@@ -707,9 +736,11 @@ fn process_job(slot: usize, warm: &mut Option<WarmAgy>, queue: &SharedQueue, ite
         *warm = WarmAgy::spawn(slot, false);
     }
 
-    let ask_timeout = Duration::from_secs(ASK_TIMEOUT_SECS);
     let mut outcome = match warm.as_mut() {
-        Some(w) => w.ask_with_cancel(&prompt, &req_id, ask_timeout, &is_cancelled),
+        Some(w) => {
+            let t = w.ask_timeout();
+            w.ask_with_cancel(&prompt, &req_id, t, &is_cancelled)
+        }
         None => AskOutcome::Failed,
     };
 
@@ -726,7 +757,10 @@ fn process_job(slot: usize, warm: &mut Option<WarmAgy>, queue: &SharedQueue, ite
         ));
         *warm = WarmAgy::spawn(slot, false);
         outcome = match warm.as_mut() {
-            Some(w) => w.ask_with_cancel(&prompt, &req_id, ask_timeout, &is_cancelled),
+            Some(w) => {
+                let t = w.ask_timeout();
+                w.ask_with_cancel(&prompt, &req_id, t, &is_cancelled)
+            }
             None => AskOutcome::Failed,
         };
         if matches!(outcome, AskOutcome::TimedOut) {
@@ -864,7 +898,8 @@ pub fn start_worker_thread() {
             };
             let mut seen_recycle = 0u64;
             loop {
-                match q.wait_next(&mut seen_recycle) {
+                let has_warm = warm.as_ref().is_some_and(|w| !w.poisoned);
+                match q.wait_next(slot, has_warm, &mut seen_recycle) {
                     Some(item) => process_job(slot, &mut warm, &q, &item),
                     None => {
                         drop(warm.take());
@@ -1071,6 +1106,21 @@ mod tests {
         assert!(q.is_cancelled("conv-a", t2));
         assert_eq!(q.pending.len(), 1);
         assert_eq!(q.pending.front().unwrap().job.conversation_id, "conv-b");
+
+        // Warm-slot routing: cold slot 1 yields single pending job to idle warm slot 0
+        q.slot_warm = [true, false];
+        q.slot_busy = [false, false];
+        assert!(q.should_yield_to_warm_slot(1, false));
+        assert!(!q.should_yield_to_warm_slot(0, true));
+
+        // When warm slot 0 is busy, cold slot 1 immediately helps in parallel
+        q.slot_busy[0] = true;
+        assert!(!q.should_yield_to_warm_slot(1, false));
+
+        // When 2+ jobs are queued, cold slot 1 does NOT yield even if slot 0 is idle
+        q.slot_busy[0] = false;
+        q.enqueue(make_job("conv-c", "/tmp/c1"));
+        assert!(!q.should_yield_to_warm_slot(1, false));
     }
 
     #[test]

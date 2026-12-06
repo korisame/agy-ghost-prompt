@@ -432,7 +432,7 @@ fn is_generic_user_folder(p: &Path) -> bool {
 }
 
 fn is_noisy_deliverable_path(s: &str) -> bool {
-    let lower = s.to_lowercase();
+    let lower = s.trim_end_matches('/').to_lowercase();
     lower.starts_with("/tmp")
         || lower.starts_with("/private/tmp")
         || lower.starts_with("/usr/")
@@ -442,13 +442,54 @@ fn is_noisy_deliverable_path(s: &str) -> bool {
         || lower.starts_with("/var/")
         || lower.starts_with("/dev/")
         || lower.contains("/.system_generated/")
+        || lower.contains("/.gemini/antigravity/brain/") && lower.contains("/scratch/")
         || lower.contains("/.git/")
         || lower.ends_with("/.git")
         || lower.contains("/node_modules/")
+        || lower.ends_with("/node_modules")
         || lower.contains("/target/")
+        || lower.ends_with("/target")
         || lower.contains("/__pycache__/")
+        || lower.ends_with("/__pycache__")
         || lower.contains("/.cache/")
+        || lower.ends_with("/.cache")
         || lower.contains("/.config/")
+        || lower.ends_with("/.config")
+}
+
+fn is_build_or_cache_dir_name(name: &str) -> bool {
+    matches!(
+        name.to_lowercase().as_str(),
+        "target"
+            | "node_modules"
+            | "__pycache__"
+            | "build"
+            | "dist"
+            | "deps"
+            | "incremental"
+            | "vendor"
+            | "venv"
+            | "scratch"
+            | "tmp"
+            | "temp"
+            | "cache"
+            | "logs"
+            | "src"
+    )
+}
+
+fn dir_has_meaningful_content(p: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(p) else {
+        return false;
+    };
+    for entry in entries.flatten().take(8) {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if !s.starts_with('.') && s != "CACHEDIR.TAG" {
+            return true;
+        }
+    }
+    false
 }
 
 fn deliverable_priority(p: &Path) -> Option<(u8, bool)> {
@@ -458,15 +499,15 @@ fn deliverable_priority(p: &Path) -> Option<(u8, bool)> {
         return None;
     }
     if meta.is_dir() {
-        if is_generic_user_folder(p) {
+        if is_generic_user_folder(p) || is_build_or_cache_dir_name(&name) {
             return None;
         }
         // `.app` bundles are directories on macOS: treat as high-priority deliverable
         if name.to_lowercase().ends_with(".app") {
             return Some((95, false));
         }
-        // Skip plain Git repo root folders when checking deliverables (keeps coding chats clean)
-        if p.join(".git").exists() {
+        // Skip plain Git repo root folders and empty / CACHEDIR.TAG-only cache dirs
+        if p.join(".git").exists() || !dir_has_meaningful_content(p) {
             return None;
         }
         return Some((100, true));
@@ -788,9 +829,16 @@ mod tests {
             .join(format!(".agy-ghost-deliv-test-{}", std::process::id()));
         // Place inside a non-dot subfolder under HOME only if writable; otherwise use dedicated non-/tmp check via deliverable_priority
         let export_dir = base.join("Export_Deck");
+        let empty_dir = base.join("Empty_Folder");
+        let target_dir = base.join("target");
         let pdf_file = base.join("summary.pdf");
         let rs_file = base.join("main.rs");
         let _ = fs::create_dir_all(&export_dir);
+        let _ = fs::write(export_dir.join("slide1.png"), b"png");
+        let _ = fs::create_dir_all(&empty_dir);
+        let _ = fs::write(empty_dir.join("CACHEDIR.TAG"), b"Signature");
+        let _ = fs::create_dir_all(&target_dir);
+        let _ = fs::write(target_dir.join("artifact.bin"), b"bin");
         let _ = fs::write(&pdf_file, b"%PDF-1.4");
         let _ = fs::write(&rs_file, b"fn main() {}");
 
@@ -798,9 +846,11 @@ mod tests {
             "{{\"type\":\"USER_INPUT\",\"content\":\"old\"}}\n\
              {{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Old [missing.pdf](file:///Users/dev/nope.pdf)\"}}\n\
              {{\"type\":\"USER_INPUT\",\"content\":\"export now\"}}\n\
-             {{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Saved [summary.pdf](file://{}) and source [main.rs](file://{}) inside `{}`\"}}\n",
+             {{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Saved [summary.pdf](file://{}), source [main.rs](file://{}), [target](file://{}), [empty](file://{}) inside `{}`\"}}\n",
             pdf_file.display(),
             rs_file.display(),
+            target_dir.display(),
+            empty_dir.display(),
             export_dir.display()
         );
         let chips = extract_turn_deliverables(&transcript);

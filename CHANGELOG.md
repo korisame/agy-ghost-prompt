@@ -2,6 +2,13 @@
 
 All notable changes to `agy-ghost-prompt` are documented here.
 
+## [v0.5.1] - 2026-12-06
+
+### Bug Fixes
+- **Prefer warm worker slot over cold on-demand slot**: `SharedQueue` now tracks per-slot warm/busy state so single jobs always route to an already-warm idle `agy` worker (~4-6s) instead of waking cold `worker[1]` via `Condvar::notify_one`. Cold `worker[1]` spawns only when `worker[0]` is actually busy or multiple jobs arrive concurrently.
+- **Cold-start timeout budget**: split timeouts between warm turns (`20s`) and cold first-turn CLI spawns (`30s`, prewarm `25s`), fixing false `15s` timeouts while `agy` finishes initial startup and TLS handshake.
+- **Cleaner Direct Action Chip filtering**: excluded bare `/target`, `node_modules`, `build`, `dist`, `src`, `scratch`, empty or `CACHEDIR.TAG`-only directories, and internal `brain/.../scratch/` checkpoints so chips only surface real user-facing deliverables.
+
 ## [v0.5.0] - 2026-12-06
 
 ### What's New
