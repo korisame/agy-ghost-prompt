@@ -1,3 +1,4 @@
+use crate::state::ActionChip;
 use serde::Deserialize;
 use std::ffi::c_void;
 use std::fs;
@@ -417,15 +418,237 @@ pub fn extract_turn_tool_signal(transcript_content: &str) -> Option<String> {
     }
 }
 
-/// Collects a compact 1–3 line workspace & tool pulse (<10ms) to ground follow-up suggestions
-/// in actual git state and unresolved command errors.
-pub fn build_workspace_pulse(
+fn is_generic_user_folder(p: &Path) -> bool {
+    let home = std::env::var("HOME").unwrap_or_default();
+    if home.is_empty() {
+        return false;
+    }
+    let h = Path::new(&home);
+    p == h
+        || p == h.join("Desktop")
+        || p == h.join("Downloads")
+        || p == h.join("Documents")
+        || p == h.join("Applications")
+}
+
+fn is_noisy_deliverable_path(s: &str) -> bool {
+    let lower = s.to_lowercase();
+    lower.starts_with("/tmp")
+        || lower.starts_with("/private/tmp")
+        || lower.starts_with("/usr/")
+        || lower.starts_with("/system/")
+        || lower.starts_with("/library/")
+        || lower.starts_with("/opt/")
+        || lower.starts_with("/var/")
+        || lower.starts_with("/dev/")
+        || lower.contains("/.system_generated/")
+        || lower.contains("/.git/")
+        || lower.ends_with("/.git")
+        || lower.contains("/node_modules/")
+        || lower.contains("/target/")
+        || lower.contains("/__pycache__/")
+        || lower.contains("/.cache/")
+        || lower.contains("/.config/")
+}
+
+fn deliverable_priority(p: &Path) -> Option<(u8, bool)> {
+    let meta = fs::metadata(p).ok()?;
+    let name = p.file_name()?.to_string_lossy();
+    if name.is_empty() || name.starts_with('.') {
+        return None;
+    }
+    if meta.is_dir() {
+        if is_generic_user_folder(p) {
+            return None;
+        }
+        // `.app` bundles are directories on macOS: treat as high-priority deliverable
+        if name.to_lowercase().ends_with(".app") {
+            return Some((95, false));
+        }
+        // Skip plain Git repo root folders when checking deliverables (keeps coding chats clean)
+        if p.join(".git").exists() {
+            return None;
+        }
+        return Some((100, true));
+    }
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase())
+        .unwrap_or_default();
+    let score = match ext.as_str() {
+        "pptx" | "key" | "pdf" | "docx" | "xlsx" | "glb" | "gltf" | "usdz" | "stl" | "3mf"
+        | "step" | "stp" | "mp4" | "mov" | "dmg" | "zip" => 90,
+        "html" | "htm" | "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "csv" | "md" => 75,
+        _ => return None,
+    };
+    Some((score, false))
+}
+
+fn format_action_label(p: &Path) -> String {
+    let base = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.to_string_lossy().into_owned());
+    let max_chars = 24;
+    let clipped: String = if base.chars().count() > max_chars {
+        let mut s: String = base.chars().take(max_chars - 1).collect();
+        s.push('…');
+        s
+    } else {
+        base
+    };
+    format!("Open {}", clipped)
+}
+
+fn clean_candidate_token(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(['`', '"', '\'', '(', ')', '[', ']', '<', '>'])
+        .trim_end_matches(['.', ',', ';', ':', '!', '?']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        if home.is_empty() {
+            return None;
+        }
+        format!("{}/{}", home, rest)
+    } else {
+        trimmed.to_string()
+    };
+    let pb = uri_or_path_to_pathbuf(&expanded)?;
+    let s = pb.to_string_lossy();
+    if is_noisy_deliverable_path(&s) {
+        return None;
+    }
+    Some(pb)
+}
+
+fn collect_paths_from_reply(text: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut push = |pb: PathBuf| {
+        if !found.contains(&pb) {
+            found.push(pb);
+        }
+    };
+
+    // 1. Explicit `file:///...` links (including percent-encoded spaces)
+    let mut cursor = text;
+    while let Some(idx) = cursor.find("file:///") {
+        let tail = &cursor[idx..];
+        let end = tail
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '`' | '>' | ']' | '\\')
+            })
+            .unwrap_or(tail.len());
+        if let Some(pb) = clean_candidate_token(&tail[..end]) {
+            push(pb);
+        }
+        cursor = &tail[end..];
+    }
+
+    // 2. Backticked paths (may contain spaces, e.g. `~/Desktop/Export Finale`)
+    let mut rest = text;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else {
+            break;
+        };
+        let inside = &after[..end];
+        if (inside.starts_with('/') || inside.starts_with("~/")) && !inside.contains('\n') {
+            if let Some(pb) = clean_candidate_token(inside) {
+                push(pb);
+            }
+        }
+        rest = &after[end + 1..];
+    }
+
+    // 3. Bare whitespace-delimited absolute / tilde paths
+    for tok in text.split_whitespace() {
+        if tok.starts_with("/Users/") || tok.starts_with("/Applications/") || tok.starts_with("~/") {
+            if let Some(pb) = clean_candidate_token(tok) {
+                push(pb);
+            }
+        }
+    }
+
+    found
+}
+
+/// Extracts up to 3 verified existing local deliverable files/folders referenced in the
+/// assistant's latest reply (`PLANNER_RESPONSE` after the final `USER_INPUT`) for the
+/// zero-turn Direct Action Chip (`Option+O`). Pure Rust, zero subprocesses, <1ms.
+pub fn extract_turn_deliverables(transcript_content: &str) -> Vec<ActionChip> {
+    let mut replies: Vec<String> = Vec::new();
+    for line in transcript_content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(step) = serde_json::from_str::<RawTranscriptStep>(line) else {
+            continue;
+        };
+        if step.step_type == "USER_INPUT" {
+            replies.clear();
+        } else if step.step_type == "PLANNER_RESPONSE" && !step.content.trim().is_empty() {
+            replies.push(step.content);
+        }
+    }
+
+    let mut scored: Vec<(u8, usize, ActionChip)> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut order = 0usize;
+
+    for reply in replies.iter().rev() {
+        for pb in collect_paths_from_reply(reply) {
+            let key = fs::canonicalize(&pb).unwrap_or_else(|_| pb.clone());
+            if seen.contains(&key) {
+                continue;
+            }
+            if let Some((score, is_dir)) = deliverable_priority(&pb) {
+                seen.push(key);
+                scored.push((
+                    score,
+                    order,
+                    ActionChip {
+                        label: format_action_label(&pb),
+                        path: pb.to_string_lossy().into_owned(),
+                        is_dir,
+                    },
+                ));
+                order += 1;
+            }
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(3).map(|(_, _, c)| c).collect()
+}
+
+pub struct WorkspaceSnapshot {
+    pub pulse: Option<String>,
+    pub repo_name: Option<String>,
+    pub deliverables: Vec<ActionChip>,
+}
+
+/// Collects workspace Git pulse, resolved repo name (for per-project learning), and verified
+/// direct-action deliverables from a single read of `transcript_path`.
+pub fn collect_workspace_snapshot(
     workspace_paths: &[String],
     cwd: &str,
     workspace_uris: &str,
     transcript_path: &str,
-) -> Option<String> {
+    include_pulse: bool,
+    include_deliverables: bool,
+) -> WorkspaceSnapshot {
     let transcript_content = fs::read_to_string(transcript_path).unwrap_or_default();
+    let deliverables = if include_deliverables {
+        extract_turn_deliverables(&transcript_content)
+    } else {
+        Vec::new()
+    };
 
     let mut candidate_dirs: Vec<PathBuf> = Vec::new();
     for p in workspace_paths {
@@ -441,25 +664,53 @@ pub fn build_workspace_pulse(
         candidate_dirs.extend(extract_recent_paths_from_transcript(&transcript_content));
     }
 
+    let mut repo_name: Option<String> = None;
     let mut lines: Vec<String> = Vec::new();
     for cand in &candidate_dirs {
         if let Some(root) = find_git_root(cand) {
-            if let Some(pulse) = collect_git_pulse(&root) {
-                lines.push(pulse.format_line());
-                break;
+            repo_name = root
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty());
+            if include_pulse {
+                if let Some(pulse) = collect_git_pulse(&root) {
+                    lines.push(pulse.format_line());
+                }
             }
+            break;
         }
     }
 
-    if let Some(tool_line) = extract_turn_tool_signal(&transcript_content) {
-        lines.push(tool_line);
+    if include_pulse {
+        if let Some(tool_line) = extract_turn_tool_signal(&transcript_content) {
+            lines.push(tool_line);
+        }
     }
 
-    if lines.is_empty() {
+    let pulse = if lines.is_empty() {
         None
     } else {
         Some(lines.join("\n"))
+    };
+
+    WorkspaceSnapshot {
+        pulse,
+        repo_name,
+        deliverables,
     }
+}
+
+/// Collects a compact 1-3 line workspace & tool pulse (<10ms) to ground follow-up suggestions
+/// in actual git state and unresolved command errors.
+#[allow(dead_code)]
+pub fn build_workspace_pulse(
+    workspace_paths: &[String],
+    cwd: &str,
+    workspace_uris: &str,
+    transcript_path: &str,
+) -> Option<String> {
+    collect_workspace_snapshot(workspace_paths, cwd, workspace_uris, transcript_path, true, false)
+        .pulse
 }
 
 #[cfg(test)]
@@ -527,5 +778,39 @@ mod tests {
         let line = r#"{"type":"PLANNER_RESPONSE","content":"Fixed [worker.rs](file:///Users/dev/repo/src/worker.rs#L10) and [log](file:///Users/dev/.gemini/antigravity/brain/abc/log.txt)"}"#;
         let paths = extract_recent_paths_from_transcript(line);
         assert_eq!(paths, vec![PathBuf::from("/Users/dev/repo/src/worker.rs")]);
+    }
+
+    #[test]
+    fn extracts_existing_deliverables_prioritizing_dirs_and_docs_over_source() {
+        let base = std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join(format!(".agy-ghost-deliv-test-{}", std::process::id()));
+        // Place inside a non-dot subfolder under HOME only if writable; otherwise use dedicated non-/tmp check via deliverable_priority
+        let export_dir = base.join("Export_Deck");
+        let pdf_file = base.join("summary.pdf");
+        let rs_file = base.join("main.rs");
+        let _ = fs::create_dir_all(&export_dir);
+        let _ = fs::write(&pdf_file, b"%PDF-1.4");
+        let _ = fs::write(&rs_file, b"fn main() {}");
+
+        let transcript = format!(
+            "{{\"type\":\"USER_INPUT\",\"content\":\"old\"}}\n\
+             {{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Old [missing.pdf](file:///Users/dev/nope.pdf)\"}}\n\
+             {{\"type\":\"USER_INPUT\",\"content\":\"export now\"}}\n\
+             {{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Saved [summary.pdf](file://{}) and source [main.rs](file://{}) inside `{}`\"}}\n",
+            pdf_file.display(),
+            rs_file.display(),
+            export_dir.display()
+        );
+        let chips = extract_turn_deliverables(&transcript);
+        let _ = fs::remove_dir_all(&base);
+
+        // Directory beats PDF, source .rs is skipped, non-existent file is skipped
+        assert_eq!(chips.len(), 2);
+        assert_eq!(chips[0].label, "Open Export_Deck");
+        assert!(chips[0].is_dir);
+        assert_eq!(chips[1].label, "Open summary.pdf");
+        assert!(!chips[1].is_dir);
     }
 }

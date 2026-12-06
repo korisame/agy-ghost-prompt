@@ -12,12 +12,28 @@ pub const MAX_LOG_BYTES: u64 = 512 * 1024; // 512 KB cap per log file
 const LOG_KEEP_BYTES: usize = 256 * 1024; // keep newest 256 KB on rotation
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActionChip {
+    /// Compact label displayed on the chip (e.g. "Open report-v4.md")
+    pub label: String,
+    /// Verified existing absolute local path to open with `/usr/bin/open`
+    pub path: String,
+    #[serde(default)]
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SuggestionEntry {
     /// Primary suggestion (always kept in sync with `suggestions[0]` for backward compatibility)
     pub text: String,
     /// Up to 3 ranked follow-up suggestions (most likely first)
     #[serde(default)]
     pub suggestions: Vec<String>,
+    /// Optional verified local files/folders mentioned in the latest reply (0-turn Option+O open)
+    #[serde(default)]
+    pub actions: Vec<ActionChip>,
+    /// Optional project bucket key used by the local self-learning feedback loop
+    #[serde(default)]
+    pub project_key: Option<String>,
     pub conversation_id: String,
     pub window_title: Option<String>,
     pub updated_at: u64,
@@ -25,24 +41,42 @@ pub struct SuggestionEntry {
 
 impl SuggestionEntry {
     pub fn from_suggestions(
+        suggestions: Vec<String>,
+        conversation_id: String,
+        window_title: Option<String>,
+        updated_at: u64,
+    ) -> Option<Self> {
+        Self::from_parts(suggestions, Vec::new(), None, conversation_id, window_title, updated_at)
+    }
+
+    pub fn from_parts(
         mut suggestions: Vec<String>,
+        mut actions: Vec<ActionChip>,
+        project_key: Option<String>,
         conversation_id: String,
         window_title: Option<String>,
         updated_at: u64,
     ) -> Option<Self> {
         suggestions.retain(|s| !s.trim().is_empty());
         suggestions.truncate(3);
-        let primary = suggestions.first()?.clone();
+        actions.retain(|a| !a.path.trim().is_empty() && !a.label.trim().is_empty());
+        actions.truncate(3);
+        if suggestions.is_empty() && actions.is_empty() {
+            return None;
+        }
+        let primary = suggestions.first().cloned().unwrap_or_default();
         Some(Self {
             text: primary,
             suggestions,
+            actions,
+            project_key,
             conversation_id,
             window_title,
             updated_at,
         })
     }
 
-    /// Returns all non-empty suggestions in ranked order (at least 1 if entry is valid).
+    /// Returns all non-empty suggestions in ranked order (at least 1 if entry has text suggestions).
     pub fn ranked_list(&self) -> Vec<String> {
         if !self.suggestions.is_empty() {
             return self.suggestions.clone();
@@ -54,7 +88,15 @@ impl SuggestionEntry {
     }
 
     pub fn has_suggestions(&self) -> bool {
+        !self.suggestions.is_empty() || !self.text.trim().is_empty() || !self.actions.is_empty()
+    }
+
+    pub fn has_text_suggestions(&self) -> bool {
         !self.suggestions.is_empty() || !self.text.trim().is_empty()
+    }
+
+    pub fn primary_existing_action(&self) -> Option<&ActionChip> {
+        self.actions.iter().find(|a| Path::new(&a.path).exists())
     }
 }
 
@@ -78,6 +120,80 @@ pub fn state_path() -> PathBuf {
 
 pub fn log_path() -> PathBuf {
     cache_dir().join("daemon.log")
+}
+
+pub fn ui_command_path() -> PathBuf {
+    cache_dir().join("ui_command.json")
+}
+
+/// Sends a lightweight one-shot UI command (`"open_prefs"` / `"open_dock"`) to the running
+/// daemon by atomically writing `~/.cache/agy-ghost-prompt/ui_command.json`, waking its
+/// existing kernel `kqueue` watcher in <20ms with zero polling.
+pub fn send_ui_command(cmd: &str) -> std::io::Result<()> {
+    let dir = cache_dir();
+    fs::create_dir_all(&dir)?;
+    let path = ui_command_path();
+    let tmp = dir.join(format!("ui_command.{}.tmp", std::process::id()));
+    let payload = serde_json::json!({ "cmd": cmd, "ts": now_secs() }).to_string();
+    fs::write(&tmp, payload)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Consumes any pending UI command written by CLI helpers (`prefs` / `dock`).
+pub fn take_ui_command() -> Option<String> {
+    let path = ui_command_path();
+    let bytes = fs::read(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let ts = val.get("ts").and_then(|v| v.as_u64()).unwrap_or(0);
+    if now_secs().saturating_sub(ts) > 15 {
+        return None;
+    }
+    val.get("cmd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// Returns unexpired suggestion entries deduplicated by `conversation_id`, sorted newest-first
+/// (used by the Multi-Chat Ghost Dock triage palette).
+pub fn active_entries_sorted(state: &GhostState, now: u64, max_age: u64) -> Vec<SuggestionEntry> {
+    let mut by_conv: HashMap<String, SuggestionEntry> = HashMap::new();
+    let mut unnamed: Vec<SuggestionEntry> = Vec::new();
+    for entry in state.by_title.values() {
+        if now.saturating_sub(entry.updated_at) > max_age || !entry.has_suggestions() {
+            continue;
+        }
+        if entry.conversation_id == "test" {
+            continue;
+        }
+        if entry.conversation_id.is_empty() {
+            unnamed.push(entry.clone());
+        } else {
+            let replace = by_conv
+                .get(&entry.conversation_id)
+                .map(|cur| entry.updated_at > cur.updated_at)
+                .unwrap_or(true);
+            if replace {
+                by_conv.insert(entry.conversation_id.clone(), entry.clone());
+            }
+        }
+    }
+    if let Some(ref latest) = state.latest {
+        if now.saturating_sub(latest.updated_at) <= max_age
+            && latest.has_suggestions()
+            && latest.conversation_id != "test"
+            && !latest.conversation_id.is_empty()
+            && !by_conv.contains_key(&latest.conversation_id)
+        {
+            by_conv.insert(latest.conversation_id.clone(), latest.clone());
+        }
+    }
+    let mut out: Vec<SuggestionEntry> = by_conv.into_values().chain(unnamed).collect();
+    out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+    out
 }
 
 /// Appends a single timestamped line to `path`, rotating cleanly when the file exceeds `MAX_LOG_BYTES`

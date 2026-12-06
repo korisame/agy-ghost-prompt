@@ -1,8 +1,12 @@
 use crate::ax::{self, AXObserverRef, AXUIElementRef, OwnedAXObserver, Rect};
 use crate::config::{config_path, load_config, save_config, AcceptKey, UserConfig};
+use crate::dock::{self, DockExecuteMode, DockUI};
+use crate::learning;
+use crate::prefs;
 use crate::state::{
     append_rotated_log, cache_dir, is_generic_window_title, load_state, log_path, normalize_title,
-    pick_suggestion, pick_suggestion_by_conversation_id, state_path, GhostState, SuggestionEntry,
+    pick_suggestion, pick_suggestion_by_conversation_id, state_path, take_ui_command, ActionChip,
+    GhostState, SuggestionEntry,
 };
 use crate::stats;
 use objc2::rc::Retained;
@@ -10,15 +14,15 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAnimationContext, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
-    NSBackingStoreType, NSBox, NSBoxType, NSColor, NSControlStateValueOff, NSControlStateValueOn,
-    NSFloatingWindowLevel, NSFont, NSImage, NSLineBreakMode, NSMenu, NSMenuDelegate, NSMenuItem,
-    NSPanel, NSScreen, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField,
-    NSVariableStatusItemLength, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
-    NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceDidActivateApplicationNotification,
-    NSWorkspaceDidDeactivateApplicationNotification, NSWorkspaceDidHideApplicationNotification,
-    NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
-    NSWorkspaceDidUnhideApplicationNotification, NSWorkspaceDidWakeNotification,
-    NSWorkspaceScreensDidWakeNotification,
+    NSBackingStoreType, NSBox, NSBoxType, NSButton, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSFloatingWindowLevel, NSFont, NSImage, NSLineBreakMode, NSMenu,
+    NSMenuDelegate, NSMenuItem, NSPanel, NSScreen, NSStatusBar, NSStatusItem, NSTextAlignment,
+    NSTextField, NSVariableStatusItemLength, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidDeactivateApplicationNotification,
+    NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
+    NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidUnhideApplicationNotification,
+    NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification,
 };
 use objc2_foundation::{
     NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer,
@@ -74,12 +78,30 @@ const KEYCODE_PAGE_UP: i64 = 116;
 const KEYCODE_PAGE_DOWN: i64 = 121;
 const KEYCODE_D: i64 = 2;
 const KEYCODE_H: i64 = 4;
+const KEYCODE_G: i64 = 5;
 const KEYCODE_Z: i64 = 6;
 const KEYCODE_X: i64 = 7;
 const KEYCODE_V: i64 = 9;
 const KEYCODE_W: i64 = 13;
+const KEYCODE_O: i64 = 31;
 const KEYCODE_U: i64 = 32;
+const KEYCODE_P: i64 = 35;
 const KEYCODE_K: i64 = 40;
+
+fn digit_index_from_keycode(keycode: i64) -> Option<usize> {
+    match keycode {
+        18 => Some(0), // 1
+        19 => Some(1), // 2
+        20 => Some(2), // 3
+        21 => Some(3), // 4
+        23 => Some(4), // 5
+        22 => Some(5), // 6
+        26 => Some(6), // 7
+        28 => Some(7), // 8
+        25 => Some(8), // 9
+        _ => None,
+    }
+}
 
 const NARROW_COMPOSER_WIDTH: f64 = 400.0;
 const FADE_IN_SECS: f64 = 0.12;
@@ -87,6 +109,140 @@ const DELETE_RECHECK_WINDOW_MS: u64 = 800;
 const TYPING_RECHECK_WINDOW_MS: u64 = 450;
 const TAB_INSERT_SUPPRESS_MS: u64 = 350;
 const MIN_HISTORY_PREFIX_CHARS: usize = 3;
+const MIN_LEADIN_PREFIX_CHARS: usize = 2;
+const MIN_MID_SENTENCE_CHARS: usize = 3;
+
+const CONVERSATIONAL_LEAD_INS: &[&str] = &[
+    "sounds good, ",
+    "va bene, ",
+    "perfetto, ",
+    "perfetto ",
+    "ottimo, ",
+    "ottimo ",
+    "awesome, ",
+    "allora, ",
+    "allora ",
+    "grazie, ",
+    "intanto ",
+    "thanks, ",
+    "great, ",
+    "bene, ",
+    "nice, ",
+    "sure, ",
+    "cool, ",
+    "yes, ",
+    "ora ",
+    "sì, ",
+    "si, ",
+    "ok, ",
+    "ok ",
+];
+
+/// Strips up to two conversational openers (e.g. `"Perfetto, ora fai commit"` -> `"fai commit"`)
+/// so smart inline completion triggers even when you skip polite lead-ins while typing.
+pub fn strip_conversational_lead_in(candidate: &str) -> Option<&str> {
+    let mut cur = candidate.trim_start();
+    let mut stripped_any = false;
+    for _ in 0..2 {
+        let lower = cur.to_lowercase();
+        let mut matched_len: Option<usize> = None;
+        for &prefix in CONVERSATIONAL_LEAD_INS {
+            if lower.starts_with(prefix) {
+                let p_chars = prefix.chars().count();
+                if let Some((byte_idx, _)) = cur.char_indices().nth(p_chars) {
+                    matched_len = Some(byte_idx);
+                    break;
+                }
+            }
+        }
+        if let Some(b) = matched_len {
+            cur = cur[b..].trim_start();
+            stripped_any = true;
+        } else {
+            break;
+        }
+    }
+    if stripped_any && !cur.is_empty() {
+        Some(cur)
+    } else {
+        None
+    }
+}
+
+/// Case-insensitive word-boundary substring matcher inside `candidate`, returning the remaining
+/// suffix after `typed` (requires `typed` >= 3 chars and remaining suffix >= 3 chars).
+pub fn match_word_boundary_substring(candidate: &str, typed: &str) -> Option<String> {
+    let typed_chars: Vec<char> = typed.chars().collect();
+    if typed_chars.len() < MIN_MID_SENTENCE_CHARS || typed.trim().is_empty() || typed.contains('\n')
+    {
+        return None;
+    }
+    let typed_lower: String = typed.to_lowercase();
+    let cand_indices: Vec<(usize, char)> = candidate.char_indices().collect();
+    if cand_indices.len() <= typed_chars.len() {
+        return None;
+    }
+    // Start at index 1 (index 0 is handled by exact prefix matcher)
+    for start in 1..=(cand_indices.len() - typed_chars.len()) {
+        let prev = cand_indices[start - 1].1;
+        if prev.is_alphanumeric() {
+            continue;
+        }
+        let slice_start = cand_indices[start].0;
+        let end_pos = start + typed_chars.len();
+        if end_pos >= cand_indices.len() {
+            continue;
+        }
+        let slice_end = cand_indices[end_pos].0;
+        if candidate[slice_start..slice_end].to_lowercase() == typed_lower {
+            let suffix = &candidate[slice_end..];
+            if suffix.trim().chars().count() >= 3 {
+                return Some(suffix.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Returns the next single word chunk (including leading whitespace, word characters, and up to
+/// one trailing space) for `Option+Right` Fish/Cursor-style word-by-word acceptance.
+pub fn next_word_chunk(text: &str) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut chars = text.char_indices().peekable();
+    let mut end_byte = 0usize;
+
+    // Include any leading whitespace first
+    while let Some(&(idx, c)) = chars.peek() {
+        if c.is_whitespace() {
+            end_byte = idx + c.len_utf8();
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    // Include one contiguous non-whitespace word
+    while let Some(&(idx, c)) = chars.peek() {
+        if !c.is_whitespace() {
+            end_byte = idx + c.len_utf8();
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    // Include a single trailing space so consecutive Option+Right presses read naturally
+    if let Some(&(idx, c)) = chars.peek() {
+        if c == ' ' {
+            end_byte = idx + c.len_utf8();
+        }
+    }
+    if end_byte == 0 {
+        None
+    } else {
+        Some(text[..end_byte].to_string())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefixMatch {
@@ -119,8 +275,11 @@ pub fn strip_prefix_case_insensitive(candidate: &str, typed: &str) -> Option<Str
     }
 }
 
-/// Fish-shell style inline prefix completion across current chat's ranked suggestions (1+ chars)
-/// and recently accepted prompts (3+ chars), deduplicated and capped at 3 matches.
+/// Smart Fish-shell inline completion in priority order (deduplicated, capped at 3):
+/// 1. Exact prefix on current chat suggestions (1+ chars)
+/// 2. Lead-in-stripped prefix on current chat suggestions (2+ chars, skips "Perfetto, " / "Ok, ")
+/// 3. Word-boundary mid-sentence match on current chat suggestions (3+ chars)
+/// 4. Exact or lead-in-stripped prefix on recently accepted history (3+ chars)
 pub fn match_prefix_candidates(
     typed: &str,
     chat_suggestions: &[String],
@@ -129,19 +288,48 @@ pub fn match_prefix_candidates(
     if typed.is_empty() || typed.trim().is_empty() || typed.contains('\n') {
         return Vec::new();
     }
+    let typed_len = typed.chars().count();
     let mut out: Vec<PrefixMatch> = Vec::new();
 
+    let push_if_new = |out: &mut Vec<PrefixMatch>, full: &str, suffix: String, from_history: bool| {
+        if !out.iter().any(|m| m.full_text.eq_ignore_ascii_case(full)) {
+            out.push(PrefixMatch {
+                full_text: full.to_string(),
+                suffix,
+                from_history,
+            });
+        }
+    };
+
+    // Tier 1: exact prefix on current chat
     for cand in chat_suggestions {
         if let Some(suffix) = strip_prefix_case_insensitive(cand, typed) {
-            if !out
-                .iter()
-                .any(|m| m.full_text.eq_ignore_ascii_case(cand))
-            {
-                out.push(PrefixMatch {
-                    full_text: cand.clone(),
-                    suffix,
-                    from_history: false,
-                });
+            push_if_new(&mut out, cand, suffix, false);
+            if out.len() >= 3 {
+                return out;
+            }
+        }
+    }
+
+    // Tier 2: lead-in-stripped prefix on current chat (2+ chars)
+    if typed_len >= MIN_LEADIN_PREFIX_CHARS {
+        for cand in chat_suggestions {
+            if let Some(body) = strip_conversational_lead_in(cand) {
+                if let Some(suffix) = strip_prefix_case_insensitive(body, typed) {
+                    push_if_new(&mut out, cand, suffix, false);
+                    if out.len() >= 3 {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+
+    // Tier 3: word-boundary mid-sentence match on current chat (3+ chars)
+    if typed_len >= MIN_MID_SENTENCE_CHARS {
+        for cand in chat_suggestions {
+            if let Some(suffix) = match_word_boundary_substring(cand, typed) {
+                push_if_new(&mut out, cand, suffix, false);
                 if out.len() >= 3 {
                     return out;
                 }
@@ -149,21 +337,16 @@ pub fn match_prefix_candidates(
         }
     }
 
-    if typed.chars().count() >= MIN_HISTORY_PREFIX_CHARS {
+    // Tier 4: exact + lead-in-stripped prefix on recent accepted history (3+ chars)
+    if typed_len >= MIN_HISTORY_PREFIX_CHARS {
         for hist in recent_accepted {
-            if let Some(suffix) = strip_prefix_case_insensitive(hist, typed) {
-                if !out
-                    .iter()
-                    .any(|m| m.full_text.eq_ignore_ascii_case(hist))
-                {
-                    out.push(PrefixMatch {
-                        full_text: hist.clone(),
-                        suffix,
-                        from_history: true,
-                    });
-                    if out.len() >= 3 {
-                        break;
-                    }
+            if let Some(suffix) = strip_prefix_case_insensitive(hist, typed).or_else(|| {
+                strip_conversational_lead_in(hist)
+                    .and_then(|body| strip_prefix_case_insensitive(body, typed))
+            }) {
+                push_if_new(&mut out, hist, suffix, true);
+                if out.len() >= 3 {
+                    break;
                 }
             }
         }
@@ -230,6 +413,10 @@ extern "C" {
 
 fn daemon_log(msg: &str) {
     append_rotated_log(&log_path(), msg);
+}
+
+pub fn is_dark_mode(mtm: MainThreadMarker) -> bool {
+    detect_dark_mode(mtm)
 }
 
 fn detect_dark_mode(mtm: MainThreadMarker) -> bool {
@@ -668,6 +855,437 @@ impl OverlayUI {
     }
 }
 
+struct PickerRowUI {
+    box_view: Retained<NSBox>,
+    num_badge: Retained<NSBox>,
+    num_label: Retained<NSTextField>,
+    text_label: Retained<NSTextField>,
+    hit_button: Retained<NSButton>,
+}
+
+/// Compact stacked 3-option floating popover anchored directly above the composer when the
+/// user cycles suggestions (`Shift+Tab` / `↑` / `↓`), allowing instant `1`/`2`/`3` or click pick.
+struct PickerUI {
+    panel: Retained<NSPanel>,
+    container: Retained<NSBox>,
+    rows: Vec<PickerRowUI>,
+    footer_label: Retained<NSTextField>,
+    visible: bool,
+    current_height: f64,
+}
+
+impl PickerUI {
+    fn new(mtm: MainThreadMarker, target: &EventTarget) -> Self {
+        let init_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(500.0, 114.0));
+        let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+            mtm.alloc::<NSPanel>(),
+            init_rect,
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        );
+        panel.setOpaque(false);
+        panel.setBackgroundColor(Some(&NSColor::clearColor()));
+        panel.setHasShadow(true);
+        panel.setIgnoresMouseEvents(false);
+        panel.setLevel(NSFloatingWindowLevel + 1);
+        panel.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::Transient
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+
+        let container = NSBox::initWithFrame(mtm.alloc::<NSBox>(), init_rect);
+        container.setBoxType(NSBoxType::Custom);
+        container.setCornerRadius(9.0);
+        container.setBorderWidth(1.0);
+        container.setContentViewMargins(NSSize::new(0.0, 0.0));
+
+        let obj: &AnyObject = target;
+        let mut rows = Vec::with_capacity(3);
+        for i in 0..3 {
+            let box_view = NSBox::initWithFrame(
+                mtm.alloc::<NSBox>(),
+                NSRect::new(NSPoint::new(6.0, 0.0), NSSize::new(488.0, 28.0)),
+            );
+            box_view.setBoxType(NSBoxType::Custom);
+            box_view.setCornerRadius(6.0);
+            box_view.setBorderWidth(0.0);
+            box_view.setContentViewMargins(NSSize::new(0.0, 0.0));
+
+            let num_badge = NSBox::initWithFrame(
+                mtm.alloc::<NSBox>(),
+                NSRect::new(NSPoint::new(7.0, 5.0), NSSize::new(18.0, 18.0)),
+            );
+            num_badge.setBoxType(NSBoxType::Custom);
+            num_badge.setCornerRadius(4.0);
+            num_badge.setBorderWidth(0.0);
+            num_badge.setContentViewMargins(NSSize::new(0.0, 0.0));
+
+            let num_label =
+                NSTextField::labelWithString(&NSString::from_str(&format!("{}", i + 1)), mtm);
+            num_label.setFont(Some(&NSFont::boldSystemFontOfSize(10.5)));
+            num_label.setAlignment(NSTextAlignment::Center);
+            num_label.setFrame(NSRect::new(NSPoint::new(0.0, 2.0), NSSize::new(18.0, 14.0)));
+            num_badge.addSubview(&num_label);
+
+            let text_label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+            text_label.setFont(Some(&NSFont::systemFontOfSize(12.5)));
+            text_label.setMaximumNumberOfLines(1);
+            text_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+
+            let hit_button = NSButton::initWithFrame(
+                mtm.alloc::<NSButton>(),
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(488.0, 28.0)),
+            );
+            hit_button.setBordered(false);
+            hit_button.setTransparent(true);
+            hit_button.setTitle(&NSString::from_str(""));
+            hit_button.setTag(i as isize);
+            unsafe {
+                hit_button.setTarget(Some(obj));
+                hit_button.setAction(Some(objc2::sel!(onPickerRowClick:)));
+            }
+
+            box_view.addSubview(&num_badge);
+            box_view.addSubview(&text_label);
+            box_view.addSubview(&hit_button);
+            box_view.setHidden(true);
+            container.addSubview(&box_view);
+
+            rows.push(PickerRowUI {
+                box_view,
+                num_badge,
+                num_label,
+                text_label,
+                hit_button,
+            });
+        }
+
+        let footer_label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        footer_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        footer_label.setAlignment(NSTextAlignment::Right);
+        container.addSubview(&footer_label);
+
+        panel.setContentView(Some(&container));
+        Self {
+            panel,
+            container,
+            rows,
+            footer_label,
+            visible: false,
+            current_height: 0.0,
+        }
+    }
+
+    fn show(
+        &mut self,
+        mtm: MainThreadMarker,
+        composer_rect: Rect,
+        suggestions: &[String],
+        selected_idx: usize,
+        inline_mode: bool,
+        dark: bool,
+    ) {
+        let count = suggestions.len().min(3);
+        if count <= 1 {
+            self.hide();
+            return;
+        }
+        let (primary_h, screen_bounds) = OverlayUI::screen_metrics(mtm);
+        let base = ax_rect_to_appkit_frame(composer_rect, primary_h, &screen_bounds);
+        let row_h = 28.0;
+        let gap = 3.0;
+        let footer_h = 18.0;
+        let pad = 6.0;
+        let total_h = pad * 2.0 + footer_h + (count as f64) * row_h + ((count - 1) as f64) * gap;
+        let w = base.w.max(260.0);
+        let x = base.x;
+        let y = base.y + base.h + 8.0;
+
+        self.panel.setFrame_display(
+            NSRect::new(NSPoint::new(x, y), NSSize::new(w, total_h)),
+            true,
+        );
+        self.container
+            .setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, total_h)));
+
+        let bg = if dark {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.095, 0.098, 0.125, 0.97)
+        } else {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.985, 0.988, 0.995, 0.98)
+        };
+        let border = if dark {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.26, 0.275, 0.33, 0.92)
+        } else {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.80, 0.82, 0.87, 0.92)
+        };
+        let fg = if dark {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.92, 0.94, 0.98, 1.0)
+        } else {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.12, 0.14, 0.19, 1.0)
+        };
+        let muted = if dark {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.58, 0.61, 0.68, 1.0)
+        } else {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.42, 0.46, 0.53, 1.0)
+        };
+        self.container.setFillColor(&bg);
+        self.container.setBorderColor(&border);
+
+        let hint = if inline_mode {
+            "↑↓ Cycle · ⇥ Complete · ⌥→ Word · ⌥⇥ Send · Esc"
+        } else {
+            "1-3 Pick · ↑↓ Cycle · ⇥ Insert · ⌥→ Word · ⌥⇥ Send · Esc"
+        };
+        self.footer_label.setStringValue(&NSString::from_str(hint));
+        self.footer_label.setTextColor(Some(&muted));
+        self.footer_label.setFrame(NSRect::new(
+            NSPoint::new(10.0, 4.0),
+            NSSize::new((w - 20.0).max(60.0), 14.0),
+        ));
+
+        let row_w = (w - pad * 2.0).max(120.0);
+        let top_y = total_h - pad;
+        for (i, row) in self.rows.iter().enumerate() {
+            if i < count {
+                let ry = top_y - ((i + 1) as f64) * row_h - (i as f64) * gap;
+                row.box_view.setFrame(NSRect::new(
+                    NSPoint::new(pad, ry),
+                    NSSize::new(row_w, row_h),
+                ));
+                row.text_label.setFrame(NSRect::new(
+                    NSPoint::new(32.0, 5.0),
+                    NSSize::new((row_w - 40.0).max(40.0), 17.0),
+                ));
+                row.hit_button.setFrame(NSRect::new(
+                    NSPoint::new(0.0, 0.0),
+                    NSSize::new(row_w, row_h),
+                ));
+                row.text_label
+                    .setStringValue(&NSString::from_str(&suggestions[i]));
+
+                let sel = i == selected_idx;
+                if sel {
+                    if dark {
+                        row.box_view
+                            .setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                                0.19, 0.26, 0.40, 0.95,
+                            ));
+                        row.num_badge
+                            .setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                                0.31, 0.52, 0.94, 1.0,
+                            ));
+                    } else {
+                        row.box_view
+                            .setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                                0.88, 0.93, 0.99, 1.0,
+                            ));
+                        row.num_badge
+                            .setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                                0.18, 0.45, 0.90, 1.0,
+                            ));
+                    }
+                    row.num_label.setTextColor(Some(&NSColor::whiteColor()));
+                    row.text_label.setTextColor(Some(&fg));
+                } else {
+                    row.box_view.setFillColor(&NSColor::clearColor());
+                    if dark {
+                        row.num_badge
+                            .setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                                0.18, 0.19, 0.24, 0.95,
+                            ));
+                    } else {
+                        row.num_badge
+                            .setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                                0.88, 0.90, 0.94, 1.0,
+                            ));
+                    }
+                    row.num_label.setTextColor(Some(&muted));
+                    row.text_label.setTextColor(Some(&muted));
+                }
+                row.box_view.setHidden(false);
+            } else {
+                row.box_view.setHidden(true);
+            }
+        }
+
+        self.current_height = total_h;
+        if !self.visible {
+            self.panel.orderFrontRegardless();
+            self.visible = true;
+        }
+    }
+
+    fn hide(&mut self) {
+        if self.visible {
+            self.panel.orderOut(None);
+            self.visible = false;
+            self.current_height = 0.0;
+        }
+    }
+}
+
+/// Sleek clickable floating pill (`⌥O · Open <deliverable>`) floating right above the composer's
+/// top-right edge so verified generated files/folders open directly with zero AI turns.
+struct ActionChipUI {
+    panel: Retained<NSPanel>,
+    container: Retained<NSBox>,
+    label: Retained<NSTextField>,
+    hit_button: Retained<NSButton>,
+    visible: bool,
+    last_label: String,
+    last_y: f64,
+    last_x: f64,
+}
+
+impl ActionChipUI {
+    fn new(mtm: MainThreadMarker, target: &EventTarget) -> Self {
+        let init_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(190.0, 24.0));
+        let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+            mtm.alloc::<NSPanel>(),
+            init_rect,
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        );
+        panel.setOpaque(false);
+        panel.setBackgroundColor(Some(&NSColor::clearColor()));
+        panel.setHasShadow(false);
+        panel.setIgnoresMouseEvents(false);
+        panel.setLevel(NSFloatingWindowLevel + 1);
+        panel.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::Transient
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+
+        let container = NSBox::initWithFrame(mtm.alloc::<NSBox>(), init_rect);
+        container.setBoxType(NSBoxType::Custom);
+        container.setCornerRadius(11.0);
+        container.setBorderWidth(1.0);
+        container.setContentViewMargins(NSSize::new(0.0, 0.0));
+
+        let label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        label.setAlignment(NSTextAlignment::Center);
+        label.setMaximumNumberOfLines(1);
+        label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+
+        let hit_button = NSButton::initWithFrame(mtm.alloc::<NSButton>(), init_rect);
+        hit_button.setBordered(false);
+        hit_button.setTransparent(true);
+        hit_button.setTitle(&NSString::from_str(""));
+        let obj: &AnyObject = target;
+        unsafe {
+            hit_button.setTarget(Some(obj));
+            hit_button.setAction(Some(objc2::sel!(onActionChipClick:)));
+        }
+
+        container.addSubview(&label);
+        container.addSubview(&hit_button);
+        panel.setContentView(Some(&container));
+        Self {
+            panel,
+            container,
+            label,
+            hit_button,
+            visible: false,
+            last_label: String::new(),
+            last_y: -1.0,
+            last_x: -1.0,
+        }
+    }
+
+    fn show(
+        &mut self,
+        mtm: MainThreadMarker,
+        composer_rect: Rect,
+        action: &ActionChip,
+        picker_offset_h: f64,
+        dark: bool,
+    ) {
+        let (primary_h, screen_bounds) = OverlayUI::screen_metrics(mtm);
+        let base = ax_rect_to_appkit_frame(composer_rect, primary_h, &screen_bounds);
+        let text = format!("↗ {} · ⌥O", action.label);
+        if self.last_label != text {
+            self.label.setStringValue(&NSString::from_str(&text));
+            self.last_label = text;
+        }
+        let chip_h = 23.0;
+        let fit_w = (self.label.fittingSize().width + 18.0).clamp(110.0, (base.w - 16.0).max(110.0));
+        let x = (base.x + base.w - fit_w - 2.0).max(base.x);
+        let extra = if picker_offset_h > 0.0 {
+            picker_offset_h + 6.0
+        } else {
+            0.0
+        };
+        let y = base.y + base.h + 10.0 + extra;
+
+        if dark {
+            self.container
+                .setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.125, 0.14, 0.185, 0.94,
+                ));
+            self.container
+                .setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.28, 0.42, 0.66, 0.78,
+                ));
+            self.label
+                .setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.76, 0.85, 0.98, 0.96,
+                )));
+        } else {
+            self.container
+                .setFillColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.94, 0.96, 1.0, 0.96,
+                ));
+            self.container
+                .setBorderColor(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.64, 0.75, 0.92, 0.90,
+                ));
+            self.label
+                .setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.16, 0.34, 0.66, 0.96,
+                )));
+        }
+
+        if (self.last_x - x).abs() > 0.5 || (self.last_y - y).abs() > 0.5 || !self.visible {
+            self.panel.setFrame_display(
+                NSRect::new(NSPoint::new(x, y), NSSize::new(fit_w, chip_h)),
+                true,
+            );
+            self.container.setFrame(NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(fit_w, chip_h),
+            ));
+            self.label.setFrame(NSRect::new(
+                NSPoint::new(6.0, 3.0),
+                NSSize::new((fit_w - 12.0).max(40.0), 16.0),
+            ));
+            self.hit_button.setFrame(NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(fit_w, chip_h),
+            ));
+            self.last_x = x;
+            self.last_y = y;
+        }
+        if !self.visible {
+            self.panel.orderFrontRegardless();
+            self.visible = true;
+        }
+    }
+
+    fn hide(&mut self) {
+        if self.visible {
+            self.panel.orderOut(None);
+            self.visible = false;
+        }
+    }
+}
+
 struct StatusBarUI {
     item: Retained<NSStatusItem>,
     _menu: Retained<NSMenu>,
@@ -702,7 +1320,7 @@ impl StatusBarUI {
                 btn.setImage(Some(&img));
                 if let Some(tag) = update_tag {
                     btn.setTitle(&NSString::from_str("•"));
-                    let tip = format!("agy-ghost-prompt — Update {} available", tag);
+                    let tip = format!("agy-ghost-prompt: Update {} available", tag);
                     btn.setToolTip(Some(&NSString::from_str(&tip)));
                 } else {
                     btn.setTitle(&NSString::from_str(""));
@@ -710,7 +1328,7 @@ impl StatusBarUI {
                 }
             } else if let Some(tag) = update_tag {
                 btn.setTitle(&NSString::from_str("⇥•"));
-                let tip = format!("agy-ghost-prompt — Update {} available", tag);
+                let tip = format!("agy-ghost-prompt: Update {} available", tag);
                 btn.setToolTip(Some(&NSString::from_str(&tip)));
             } else {
                 btn.setTitle(&NSString::from_str("⇥"));
@@ -791,7 +1409,7 @@ fn rebuild_status_menu(mtm: MainThreadMarker, menu: &NSMenu, target: &EventTarge
         ));
     } else if let Some((tag, url)) = crate::update::cached_available_update() {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        let install_label = format!("Update Available ({}) — Install Now", tag);
+        let install_label = format!("Update Available ({}): Install Now", tag);
         menu.addItem(&make_menu_item(
             mtm,
             &install_label,
@@ -825,6 +1443,24 @@ fn rebuild_status_menu(mtm: MainThreadMarker, menu: &NSMenu, target: &EventTarge
     menu.addItem(&make_menu_item(mtm, &stats_line, None, None, false, None));
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
+    menu.addItem(&make_menu_item(
+        mtm,
+        "Open Ghost Dock… (⌥⇧G)",
+        Some(objc2::sel!(onOpenGhostDock:)),
+        Some(target),
+        false,
+        None,
+    ));
+    menu.addItem(&make_menu_item(
+        mtm,
+        "Preferences & Stats…",
+        Some(objc2::sel!(onOpenPreferences:)),
+        Some(target),
+        false,
+        None,
+    ));
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
     let pause_title = if cfg.paused {
         "Resume Ghost Prompts"
     } else {
@@ -850,10 +1486,37 @@ fn rebuild_status_menu(mtm: MainThreadMarker, menu: &NSMenu, target: &EventTarge
 
     menu.addItem(&make_menu_item(
         mtm,
-        "Inline Typing Completion",
+        "Smart Inline Completion",
         Some(objc2::sel!(onToggleInlineCompletion:)),
         Some(target),
         cfg.inline_completion,
+        None,
+    ));
+
+    menu.addItem(&make_menu_item(
+        mtm,
+        "Stacked 3-Option Popover",
+        Some(objc2::sel!(onToggleStackedPicker:)),
+        Some(target),
+        cfg.stacked_picker,
+        None,
+    ));
+
+    menu.addItem(&make_menu_item(
+        mtm,
+        "Direct Action Chip (⌥O)",
+        Some(objc2::sel!(onToggleDirectActionChip:)),
+        Some(target),
+        cfg.direct_action_chip,
+        None,
+    ));
+
+    menu.addItem(&make_menu_item(
+        mtm,
+        "Multi-Chat Ghost Dock (⌥⇧G)",
+        Some(objc2::sel!(onToggleGhostDock:)),
+        Some(target),
+        cfg.ghost_dock,
         None,
     ));
 
@@ -868,7 +1531,7 @@ fn rebuild_status_menu(mtm: MainThreadMarker, menu: &NSMenu, target: &EventTarge
 
     menu.addItem(&make_menu_item(
         mtm,
-        "Match My Phrasing Style",
+        "Self-Learning Style Memory",
         Some(objc2::sel!(onTogglePersonalize:)),
         Some(target),
         cfg.personalize_style,
@@ -1028,10 +1691,14 @@ fn update_config_live<F: FnOnce(&mut UserConfig)>(mtm: MainThreadMarker, f: F) {
             sync_menubar(mtm, st);
             if st.user_config.paused {
                 st.ui.hide();
+                st.picker_ui.hide();
+                st.action_chip_ui.hide();
                 st.active = None;
+                st.active_action = None;
             }
         }
     });
+    prefs::refresh_if_open(mtm);
     schedule_refresh(0.05);
 }
 
@@ -1078,7 +1745,7 @@ fn trigger_update_check(force: bool, notify_up_to_date: bool) {
                         send_macos_notification(
                             "agy-ghost-prompt",
                             &format!(
-                                "Update {} available — open the menu bar icon to install, or run `agy-ghost-prompt update`.",
+                                "Update {} available: open the menu bar icon to install, or run `agy-ghost-prompt update`.",
                                 rel.tag_name
                             ),
                         );
@@ -1108,6 +1775,8 @@ fn trigger_update_check(force: bool, notify_up_to_date: bool) {
 struct ActiveSuggestion {
     pid: i32,
     rect: Rect,
+    conversation_id: String,
+    project_key: Option<String>,
     /// Full prompt strings (for stats recording & history)
     suggestions: Vec<String>,
     /// Displayed & inserted strings (full text in empty mode; remaining suffix in inline mode)
@@ -1123,6 +1792,9 @@ struct ActiveSuggestion {
 
 struct DaemonState {
     ui: OverlayUI,
+    picker_ui: PickerUI,
+    action_chip_ui: ActionChipUI,
+    dock_ui: DockUI,
     status_bar: Option<StatusBarUI>,
     ghost_state: GhostState,
     state_mtime: Option<SystemTime>,
@@ -1153,10 +1825,132 @@ struct DaemonState {
     shown_batches: HashSet<(u64, String)>,
     accepted_batches: HashSet<(u64, String)>,
     active: Option<ActiveSuggestion>,
+    active_action: Option<(Rect, ActionChip)>,
     tap_port: CFMachPortRef,
     event_target: Retained<EventTarget>,
     pending_timer: Option<Retained<NSTimer>>,
     _update_timer: Option<Retained<NSTimer>>,
+}
+
+impl DaemonState {
+    fn hide_all_composer_overlays(&mut self) {
+        self.ui.hide();
+        self.picker_ui.hide();
+        self.action_chip_ui.hide();
+        self.active = None;
+        self.active_action = None;
+    }
+}
+
+pub fn request_manual_update_check() {
+    trigger_update_check(true, true);
+}
+
+pub fn request_open_dock_from_ui() {
+    if let Some(mtm) = MainThreadMarker::new() {
+        toggle_ghost_dock(mtm, true);
+    }
+}
+
+pub fn request_dock_click_dispatch() {
+    let Some(row_idx) = dock::take_pending_click_row() else {
+        return;
+    };
+    let chosen = STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let st = borrow.as_mut()?;
+        let item = st.dock_ui.item_at(row_idx)?;
+        st.dock_ui.hide();
+        Some(item)
+    });
+    if let Some(item) = chosen {
+        dock::execute_dock_action(item, DockExecuteMode::Insert);
+    }
+}
+
+fn toggle_ghost_dock(mtm: MainThreadMarker, force_open: bool) {
+    let opened = STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(ref mut st) = *borrow else {
+            return false;
+        };
+        if st.dock_ui.visible && !force_open {
+            st.dock_ui.hide();
+            return false;
+        }
+        // Always refresh state.json when opening Ghost Dock so counts/titles are exact
+        st.ghost_state = load_state();
+        st.state_mtime = fs::metadata(state_path())
+            .ok()
+            .and_then(|m| m.modified().ok());
+        let dark = detect_dark_mode(mtm);
+        st.picker_ui.hide();
+        st.dock_ui
+            .open(mtm, &st.ghost_state, st.user_config.max_age_secs, dark);
+        true
+    });
+    if opened {
+        std::thread::spawn(stats::record_dock_opened);
+    }
+}
+
+struct AcceptPayload {
+    pid: i32,
+    insert_text: String,
+    full_text: String,
+    and_send: bool,
+    first_accept: bool,
+    conv_id: String,
+    project_key: Option<String>,
+}
+
+fn accept_active_at_index(
+    st: &mut DaemonState,
+    idx: usize,
+    and_send: bool,
+) -> Option<AcceptPayload> {
+    let active = st.active.as_ref()?;
+    if idx >= active.insert_texts.len() || idx >= active.suggestions.len() {
+        return None;
+    }
+    let inline_mode = active.inline_start_x.is_some();
+    let pid = active.pid;
+    let insert_text = active.insert_texts[idx].clone();
+    let full_text = active.suggestions[idx].clone();
+    let conv_id = active.conversation_id.clone();
+    let project_key = active.project_key.clone();
+    let key = active.key.clone();
+    let first_accept = !active.is_test && st.accepted_batches.insert(key.clone());
+    if and_send && !inline_mode {
+        st.dismissed.insert(key);
+    }
+    if !and_send {
+        st.suppress_until = Some(Instant::now() + Duration::from_millis(TAB_INSERT_SUPPRESS_MS));
+    }
+    st.delete_recheck_deadline = None;
+    st.typing_recheck_deadline = None;
+    st.inline_dismissed_text = None;
+    st.active = None;
+    st.ui.hide();
+    st.picker_ui.hide();
+    if and_send {
+        st.action_chip_ui.hide();
+        st.active_action = None;
+    } else if let Some((rect, ref chip)) = st.active_action {
+        if let Some(mtm) = MainThreadMarker::new() {
+            st.action_chip_ui
+                .show(mtm, rect, chip, 0.0, detect_dark_mode(mtm));
+        }
+    }
+    Some(AcceptPayload {
+        pid,
+        insert_text,
+        full_text,
+        and_send,
+        first_accept,
+        conv_id,
+        project_key,
+    })
 }
 
 /// Returns true if the keydown event can delete, cut, or undo text back to an empty composer.
@@ -1301,6 +2095,9 @@ extern "C" fn event_tap_callback(
                 | K_CG_EVENT_FLAG_MASK_CONTROL
                 | K_CG_EVENT_FLAG_MASK_SHIFT))
             == 0;
+    let option_shift_only = (flags & (K_CG_EVENT_FLAG_MASK_ALTERNATE | K_CG_EVENT_FLAG_MASK_SHIFT))
+        == (K_CG_EVENT_FLAG_MASK_ALTERNATE | K_CG_EVENT_FLAG_MASK_SHIFT)
+        && (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL)) == 0;
     let cmd_only = (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0
         && (flags & (K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_ALTERNATE)) == 0;
     let has_mods = (flags
@@ -1310,9 +2107,29 @@ extern "C" fn event_tap_callback(
             | K_CG_EVENT_FLAG_MASK_SHIFT))
         != 0;
 
+    // Global Multi-Chat Ghost Dock hotkey: Option+Shift+G (works from any macOS app!)
+    if option_shift_only && keycode == KEYCODE_G {
+        let enabled = STATE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|s| s.user_config.ghost_dock)
+                .unwrap_or(false)
+        });
+        if enabled {
+            if let Some(mtm) = MainThreadMarker::new() {
+                toggle_ghost_dock(mtm, false);
+            }
+            return ptr::null_mut();
+        }
+    }
+
     let mut swallow = false;
-    // (pid, insert_text, full_prompt_for_stats, and_send, record_stat)
-    let mut to_insert: Option<(i32, String, String, bool, bool)> = None;
+    let mut to_insert: Option<AcceptPayload> = None;
+    let mut to_insert_word: Option<(i32, String)> = None;
+    let mut to_open_action: Option<String> = None;
+    let mut dock_exec: Option<(dock::DockItem, DockExecuteMode)> = None;
+    let mut open_prefs_now = false;
+    let mut dismissed_learning: Option<(String, String, Option<String>)> = None;
     let mut recheck_delay: Option<f64> = None;
     let mut stat_cycled = false;
     let mut stat_dismissed = false;
@@ -1322,6 +2139,79 @@ extern "C" fn event_tap_callback(
         let Some(ref mut st) = *borrow else {
             return;
         };
+
+        // 1. Multi-Chat Ghost Dock modal navigation (takes priority while open)
+        if st.dock_ui.visible {
+            if keycode == KEYCODE_ESCAPE && !has_mods {
+                st.dock_ui.hide();
+                swallow = true;
+            } else if keycode == KEYCODE_DOWN && !has_mods {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    st.dock_ui.move_selection(mtm, 1);
+                }
+                swallow = true;
+            } else if keycode == KEYCODE_UP && !has_mods {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    st.dock_ui.move_selection(mtm, -1);
+                }
+                swallow = true;
+            } else if (keycode == KEYCODE_RIGHT && !has_mods) || (keycode == KEYCODE_TAB && shift_only)
+            {
+                st.dock_ui.cycle_selected_suggestion(1);
+                swallow = true;
+            } else if keycode == KEYCODE_LEFT && !has_mods {
+                st.dock_ui.cycle_selected_suggestion(-1);
+                swallow = true;
+            } else if (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER) && option_only {
+                if let Some(item) = st.dock_ui.selected_item() {
+                    st.dock_ui.hide();
+                    dock_exec = Some((item, DockExecuteMode::InsertAndSend));
+                }
+                swallow = true;
+            } else if (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER) && !has_mods {
+                if let Some(item) = st.dock_ui.selected_item() {
+                    st.dock_ui.hide();
+                    dock_exec = Some((item, DockExecuteMode::Insert));
+                }
+                swallow = true;
+            } else if keycode == KEYCODE_TAB && !has_mods {
+                if let Some(item) = st.dock_ui.selected_item() {
+                    st.dock_ui.hide();
+                    dock_exec = Some((item, DockExecuteMode::FocusOnly));
+                }
+                swallow = true;
+            } else if keycode == KEYCODE_O && option_only {
+                if let Some(item) = st.dock_ui.selected_item() {
+                    if let Some(act) = item.action {
+                        st.dock_ui.hide();
+                        to_open_action = Some(act.path);
+                    }
+                }
+                swallow = true;
+            } else if keycode == KEYCODE_P && option_only {
+                st.dock_ui.hide();
+                open_prefs_now = true;
+                swallow = true;
+            } else if !has_mods {
+                if let Some(idx) = digit_index_from_keycode(keycode) {
+                    if let Some(item) = st.dock_ui.item_at(idx) {
+                        st.dock_ui.hide();
+                        dock_exec = Some((item, DockExecuteMode::Insert));
+                        swallow = true;
+                    }
+                }
+            }
+            return;
+        }
+
+        // 2. Direct Action Chip hotkey (Option+O opens verified local deliverable with 0 AI turns)
+        if option_only && keycode == KEYCODE_O && st.user_config.direct_action_chip {
+            if let Some((_, ref chip)) = st.active_action {
+                to_open_action = Some(chip.path.clone());
+                swallow = true;
+                return;
+            }
+        }
 
         if !st.ui.visible {
             // Only act on non-visible keys when Antigravity is actually active
@@ -1344,6 +2234,7 @@ extern "C" fn event_tap_callback(
                     st.delete_recheck_deadline = None;
                     st.typing_recheck_deadline = None;
                     st.inline_dismissed_text = None;
+                    st.picker_ui.hide();
                 } else if is_delete_or_undo_key(keycode, flags) {
                     // Chromium/Lexical often updates its AX placeholder asynchronously after
                     // Backspace/Delete/Cmd+X/Cmd+Z: arm an 800ms settle window (zero idle polling).
@@ -1370,7 +2261,25 @@ extern "C" fn event_tap_callback(
         };
         let inline_mode = active.inline_start_x.is_some();
 
+        // Quick 1/2/3 pick while Stacked 3-Option Popover is open on empty composer
+        if st.picker_ui.visible && !inline_mode && !has_mods {
+            if let Some(idx) = digit_index_from_keycode(keycode) {
+                if idx < active.suggestions.len() {
+                    if let Some(payload) = accept_active_at_index(st, idx, false) {
+                        to_insert = Some(payload);
+                        swallow = true;
+                        return;
+                    }
+                }
+            }
+        }
+
+        let Some(active) = st.active.as_mut() else {
+            return;
+        };
+
         // Cycle suggestions: Shift+Tab or Down Arrow -> next; Up Arrow -> previous
+        // Also reveals the Stacked 3-Option Popover above the composer (when enabled).
         let cycle_delta: Option<isize> = if active.suggestions.len() > 1 {
             if (keycode == KEYCODE_TAB && shift_only) || (keycode == KEYCODE_DOWN && !has_mods) {
                 Some(1)
@@ -1392,86 +2301,114 @@ extern "C" fn event_tap_callback(
             };
             let idx = active.selected_idx;
             let text = active.insert_texts[idx].clone();
+            let full_list = active.suggestions.clone();
             let rect = active.rect;
             let inline_x = active.inline_start_x;
+            let is_test = active.is_test;
             let accept_key = st.user_config.parsed_accept_key();
             if let Some(mtm) = MainThreadMarker::new() {
+                let dark = detect_dark_mode(mtm);
                 st.ui
                     .show(mtm, rect, &text, accept_key, idx, len, inline_x, false);
+                if st.user_config.stacked_picker && full_list.len() > 1 {
+                    st.picker_ui
+                        .show(mtm, rect, &full_list, idx, inline_x.is_some(), dark);
+                    if let Some((chip_rect, ref chip)) = st.active_action {
+                        st.action_chip_ui.show(
+                            mtm,
+                            chip_rect,
+                            chip,
+                            st.picker_ui.current_height,
+                            dark,
+                        );
+                    }
+                }
             }
             daemon_log(&format!("cycled [{}/{}]: {:?}", idx + 1, len, text));
-            stat_cycled = !active.is_test;
+            stat_cycled = !is_test;
             swallow = true;
             return;
         }
 
+        // Option+Right -> word-by-word accept (Fish / Cursor style) in both empty and inline mode!
+        if option_only && keycode == KEYCODE_RIGHT {
+            let pid = active.pid;
+            let remaining = active.insert_texts[active.selected_idx].clone();
+            if let Some(chunk) = next_word_chunk(&remaining) {
+                st.ui.hide();
+                st.picker_ui.hide();
+                st.active = None;
+                st.inline_dismissed_text = None;
+                st.typing_recheck_deadline =
+                    Some(Instant::now() + Duration::from_millis(TYPING_RECHECK_WINDOW_MS));
+                recheck_delay = Some(0.055);
+                to_insert_word = Some((pid, chunk));
+                swallow = true;
+                return;
+            }
+        }
+
         let accept_key = st.user_config.parsed_accept_key();
+        let sel_idx = active.selected_idx;
 
         // Option+Tab -> Accept & Send immediately (when enabled)
         if st.user_config.accept_and_send && keycode == KEYCODE_TAB && option_only {
-            let pid = active.pid;
-            let insert_text = active.insert_texts[active.selected_idx].clone();
-            let full_text = active.suggestions[active.selected_idx].clone();
-            let key = active.key.clone();
-            let record_stat = !active.is_test && st.accepted_batches.insert(key.clone());
-            if !inline_mode {
-                st.dismissed.insert(key);
+            if let Some(payload) = accept_active_at_index(st, sel_idx, true) {
+                to_insert = Some(payload);
+                swallow = true;
             }
-            st.delete_recheck_deadline = None;
-            st.typing_recheck_deadline = None;
-            st.inline_dismissed_text = None;
-            st.active = None;
-            st.ui.hide();
-            swallow = true;
-            to_insert = Some((pid, insert_text, full_text, true, record_stat));
         } else if accept_key.matches_keycode(keycode) && !has_mods {
             // Plain Tab (insert-only): do NOT permanently dismiss, so deleting the inserted text
             // back to empty brings the ghost prompt right back (matching Codex behavior).
-            let pid = active.pid;
-            let insert_text = active.insert_texts[active.selected_idx].clone();
-            let full_text = active.suggestions[active.selected_idx].clone();
-            let key = active.key.clone();
-            let record_stat = !active.is_test && st.accepted_batches.insert(key);
-            st.suppress_until =
-                Some(Instant::now() + Duration::from_millis(TAB_INSERT_SUPPRESS_MS));
-            st.delete_recheck_deadline = None;
-            st.typing_recheck_deadline = None;
-            st.inline_dismissed_text = None;
-            st.active = None;
-            st.ui.hide();
-            swallow = true;
-            to_insert = Some((pid, insert_text, full_text, false, record_stat));
+            if let Some(payload) = accept_active_at_index(st, sel_idx, false) {
+                to_insert = Some(payload);
+                swallow = true;
+            }
         } else if keycode == KEYCODE_ESCAPE && !has_mods {
             let key = active.key.clone();
             let is_test = active.is_test;
             let typed_prefix = active.typed_prefix.clone();
+            let dismissed_text = active.suggestions[sel_idx].clone();
+            let conv_id = active.conversation_id.clone();
+            let pkey = active.project_key.clone();
             if inline_mode {
                 st.inline_dismissed_text = Some(typed_prefix);
             } else {
                 st.dismissed.insert(key);
+                if !is_test && st.user_config.personalize_style {
+                    dismissed_learning = Some((conv_id, dismissed_text, pkey));
+                }
             }
             st.delete_recheck_deadline = None;
             st.typing_recheck_deadline = None;
             st.active = None;
             st.ui.hide();
+            st.picker_ui.hide();
+            if let Some((chip_rect, ref chip)) = st.active_action {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    st.action_chip_ui
+                        .show(mtm, chip_rect, chip, 0.0, detect_dark_mode(mtm));
+                }
+            }
             stat_dismissed = !is_test;
         } else if inline_mode && (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER) && !has_mods {
-            // User hit Enter to send what they typed manually in inline mode
             st.delete_recheck_deadline = None;
             st.typing_recheck_deadline = None;
             st.inline_dismissed_text = None;
             st.active = None;
             st.ui.hide();
+            st.picker_ui.hide();
         } else if inline_mode && is_delete_or_undo_key(keycode, flags) {
             st.ui.hide();
+            st.picker_ui.hide();
             st.active = None;
             st.inline_dismissed_text = None;
             st.delete_recheck_deadline =
                 Some(Instant::now() + Duration::from_millis(DELETE_RECHECK_WINDOW_MS));
             recheck_delay = Some(0.055);
         } else if cmd_only && keycode == KEYCODE_V {
-            // Pasting into composer: hide immediately, recheck shortly for inline match
             st.ui.hide();
+            st.picker_ui.hide();
             st.active = None;
             if st.user_config.inline_completion {
                 st.typing_recheck_deadline =
@@ -1482,6 +2419,7 @@ extern "C" fn event_tap_callback(
             // Keep ghost prompt visible if user taps Backspace/Left/Return on an already-empty box
         } else if (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL)) == 0 {
             st.ui.hide();
+            st.picker_ui.hide();
             st.active = None;
             if st.user_config.inline_completion {
                 st.inline_dismissed_text = None;
@@ -1492,31 +2430,67 @@ extern "C" fn event_tap_callback(
         }
     });
 
+    if open_prefs_now {
+        if let Some(mtm) = MainThreadMarker::new() {
+            prefs::show_preferences(mtm, detect_dark_mode(mtm));
+        }
+    }
+    if let Some((item, mode)) = dock_exec {
+        dock::execute_dock_action(item, mode);
+    }
+    if let Some(path) = to_open_action {
+        let ok = dock::open_action_path(&path);
+        daemon_log(&format!("Direct action open (ok={}): {:?}", ok, path));
+    }
     if stat_cycled {
         std::thread::spawn(stats::record_cycled);
     }
     if stat_dismissed {
         std::thread::spawn(stats::record_dismissed);
     }
+    if let Some((cid, txt, pk)) = dismissed_learning {
+        std::thread::spawn(move || learning::record_dismissed_offer(&cid, &txt, pk.as_deref()));
+    }
 
     if let Some(delay) = recheck_delay {
         schedule_refresh(delay);
     }
 
-    if let Some((pid, insert_text, full_text, and_send, first_accept)) = to_insert {
+    if let Some((pid, chunk)) = to_insert_word {
         if let Some(composer) = ax::inspect_composer(pid) {
-            let ok = if and_send {
-                ax::insert_and_submit(&composer, &insert_text)
+            if ax::insert_into_composer(&composer, &chunk) {
+                daemon_log(&format!("Word accepted: {:?}", chunk));
+                std::thread::spawn(move || stats::record_word_accepted(&chunk));
+            }
+        }
+    }
+
+    if let Some(p) = to_insert {
+        if let Some(composer) = ax::inspect_composer(p.pid) {
+            let ok = if p.and_send {
+                ax::insert_and_submit(&composer, &p.insert_text)
             } else {
-                ax::insert_into_composer(&composer, &insert_text)
+                ax::insert_into_composer(&composer, &p.insert_text)
             };
             daemon_log(&format!(
                 "Accepted (inserted={}, sent={}): {:?}",
-                ok, and_send, insert_text
+                ok, p.and_send, p.insert_text
             ));
-            if ok && first_accept {
-                let recorded = full_text.clone();
-                std::thread::spawn(move || stats::record_accepted(&recorded, and_send));
+            if ok && p.first_accept {
+                let recorded = p.full_text;
+                let and_send = p.and_send;
+                let conv_id = p.conv_id;
+                let project_key = p.project_key;
+                std::thread::spawn(move || {
+                    stats::record_accepted(&recorded, and_send);
+                    if !conv_id.is_empty() && conv_id != "test" {
+                        learning::record_accepted_offer(
+                            &conv_id,
+                            &recorded,
+                            project_key.as_deref(),
+                        );
+                    }
+                });
             }
         } else {
             daemon_log("Accepted but composer not found");
@@ -1617,7 +2591,17 @@ fn pick_suggestion_with_fallback<'a>(
 }
 
 fn refresh_overlay(mtm: MainThreadMarker) {
+    // Handle any one-shot CLI IPC commands (`agy-ghost-prompt prefs` / `dock`) delivered via kqueue
+    if let Some(cmd) = take_ui_command() {
+        match cmd.as_str() {
+            "open_prefs" => prefs::show_preferences(mtm, detect_dark_mode(mtm)),
+            "open_dock" => toggle_ghost_dock(mtm, true),
+            _ => {}
+        }
+    }
+
     let mut newly_shown = false;
+    let mut refresh_prefs = false;
 
     STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -1641,6 +2625,7 @@ fn refresh_overlay(mtm: MainThreadMarker) {
             st.user_config = load_config();
             st.config_mtime = cfg_mtime;
             sync_menubar(mtm, st);
+            refresh_prefs = true;
         }
 
         // Reload recent_accepted from stats.json only when mtime changed (zero idle I/O)
@@ -1649,6 +2634,7 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         if st.stats_mtime != stats_mtime {
             st.recent_accepted = stats::recent_accepted_prompts();
             st.stats_mtime = stats_mtime;
+            refresh_prefs = true;
         }
 
         // Reload cached update availability when update_check.json changes (via kqueue)
@@ -1661,8 +2647,7 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         }
 
         if st.user_config.paused {
-            st.ui.hide();
-            st.active = None;
+            st.hide_all_composer_overlays();
             st.delete_recheck_deadline = None;
             st.typing_recheck_deadline = None;
             return;
@@ -1672,6 +2657,7 @@ fn refresh_overlay(mtm: MainThreadMarker) {
             let now = Instant::now();
             if now < until {
                 st.ui.hide();
+                st.picker_ui.hide();
                 st.active = None;
                 let rem = (until - now).as_secs_f64().max(0.05);
                 let timer = unsafe {
@@ -1690,8 +2676,7 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         }
 
         let Some(pid) = ax::frontmost_antigravity_pid() else {
-            st.ui.hide();
-            st.active = None;
+            st.hide_all_composer_overlays();
             st.delete_recheck_deadline = None;
             st.last_window_title.clear();
             return;
@@ -1700,25 +2685,17 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         ensure_observer_attached(st, pid);
 
         if !ax::is_topmost_on_screen_window(pid) {
-            st.ui.hide();
-            st.active = None;
-            // During cold launch after reboot, Antigravity can be frontmost for several seconds
-            // before its first Electron window appears or its AX server accepts subscriptions.
+            st.hide_all_composer_overlays();
             if st.ax_observer.is_none() {
                 schedule_cold_rearm(st, None);
             } else {
-                // Brief settle for Space transitions / app activation animations
                 schedule_cold_rearm(st, Some(4));
             }
             return;
         }
 
         let Some(composer) = ax::inspect_composer(pid) else {
-            st.ui.hide();
-            st.active = None;
-            // Self-heal during Electron cold launch (renderer spawns seconds after NSApplication)
-            // or after renderer reload/wake by re-enabling AXManualAccessibility and re-attaching
-            // AXObserver within a bounded ~18s backoff window (0.0% idle CPU once stopped).
+            st.hide_all_composer_overlays();
             let _ = ax::enable_manual_accessibility(pid);
             if st.ax_observer.is_none() || st.ax_rearm_attempts == 2 || st.ax_rearm_attempts == 5 {
                 st.ax_observer = None;
@@ -1728,7 +2705,6 @@ fn refresh_overlay(mtm: MainThreadMarker) {
             return;
         };
 
-        // Composer is live: if AXObserver failed earlier during boot, attach now and clear retry budget
         if st.ax_observer.is_none() {
             ensure_observer_attached(st, pid);
         }
@@ -1739,15 +2715,35 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         if composer.other_input_focused
             || st.user_config.is_project_disabled(&[&composer.window_title])
         {
-            st.ui.hide();
-            st.active = None;
+            st.hide_all_composer_overlays();
             st.delete_recheck_deadline = None;
             st.typing_recheck_deadline = None;
             return;
         }
 
+        let dark = detect_dark_mode(mtm);
+        let fallback_cid = resolve_fallback_conv_id(st, &composer.window_title);
+        let entry_opt = pick_suggestion_with_fallback(
+            &st.ghost_state,
+            &composer.window_title,
+            fallback_cid.as_deref(),
+        )
+        .cloned();
+
+        // Sync Direct Action Chip (even for 0ms deliverable-only entries while `agy` thinks!)
+        let chip_opt = if st.user_config.direct_action_chip && !st.dock_ui.visible {
+            entry_opt.as_ref().and_then(|e| {
+                if composer.is_agent_running && e.conversation_id != "test" {
+                    None
+                } else {
+                    e.primary_existing_action().cloned()
+                }
+            })
+        } else {
+            None
+        };
+
         if !composer.is_empty {
-            // Clear inline Esc dismissal as soon as the typed text changes
             if st
                 .inline_dismissed_text
                 .as_deref()
@@ -1762,23 +2758,27 @@ fn refresh_overlay(mtm: MainThreadMarker) {
                 && composer.caret_at_end
                 && st.inline_dismissed_text.as_deref() != Some(composer.live_text.as_str())
             {
-                let fallback_cid = resolve_fallback_conv_id(st, &composer.window_title);
-                let (chat_suggestions, batch_key, is_test) = match pick_suggestion_with_fallback(
-                    &st.ghost_state,
-                    &composer.window_title,
-                    fallback_cid.as_deref(),
-                ) {
-                    Some(entry)
+                let (chat_suggestions, batch_key, is_test, conv_id, proj_key) = match entry_opt {
+                    Some(ref entry)
                         if (!composer.is_agent_running || entry.conversation_id == "test")
+                            && entry.has_text_suggestions()
                             && !st.dismissed.contains(&(entry.updated_at, entry.text.clone())) =>
                     {
                         (
                             entry.ranked_list(),
                             (entry.updated_at, entry.text.clone()),
                             entry.conversation_id == "test",
+                            entry.conversation_id.clone(),
+                            entry.project_key.clone(),
                         )
                     }
-                    _ => (Vec::new(), (0, "history".to_string()), false),
+                    _ => (
+                        Vec::new(),
+                        (0, "history".to_string()),
+                        false,
+                        String::new(),
+                        None,
+                    ),
                 };
 
                 let matches = match_prefix_candidates(
@@ -1817,9 +2817,23 @@ fn refresh_overlay(mtm: MainThreadMarker) {
                         Some(caret_x),
                         false,
                     ) {
+                        if st.picker_ui.visible && st.user_config.stacked_picker && total > 1 {
+                            st.picker_ui.show(
+                                mtm,
+                                composer.rect,
+                                &suggestions,
+                                selected_idx,
+                                true,
+                                dark,
+                            );
+                        } else {
+                            st.picker_ui.hide();
+                        }
                         st.active = Some(ActiveSuggestion {
                             pid,
                             rect: composer.rect,
+                            conversation_id: conv_id,
+                            project_key: proj_key,
                             suggestions,
                             insert_texts,
                             inline_start_x: Some(caret_x),
@@ -1835,10 +2849,19 @@ fn refresh_overlay(mtm: MainThreadMarker) {
 
             if !shown_inline {
                 st.ui.hide();
+                st.picker_ui.hide();
                 st.active = None;
             }
 
-            // Keep bounded settle window alive while Chromium/Lexical commits recent delete/typing
+            if let Some(chip) = chip_opt {
+                st.action_chip_ui
+                    .show(mtm, composer.rect, &chip, st.picker_ui.current_height, dark);
+                st.active_action = Some((composer.rect, chip));
+            } else {
+                st.action_chip_ui.hide();
+                st.active_action = None;
+            }
+
             let now = Instant::now();
             let active_deadline = st
                 .delete_recheck_deadline
@@ -1877,81 +2900,91 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         st.typing_recheck_deadline = None;
         st.inline_dismissed_text = None;
 
-        let fallback_cid = resolve_fallback_conv_id(st, &composer.window_title);
-        let Some(entry) = pick_suggestion_with_fallback(
-            &st.ghost_state,
-            &composer.window_title,
-            fallback_cid.as_deref(),
-        ) else {
-            st.ui.hide();
-            st.active = None;
+        let Some(entry) = entry_opt else {
+            st.hide_all_composer_overlays();
             return;
         };
 
         if composer.is_agent_running && entry.conversation_id != "test" {
-            st.ui.hide();
-            st.active = None;
+            st.hide_all_composer_overlays();
             return;
         }
 
         let suggestions = entry.ranked_list();
-        if suggestions.is_empty() {
-            st.ui.hide();
-            st.active = None;
-            return;
-        }
-
         let key = (entry.updated_at, entry.text.clone());
-        if st.dismissed.contains(&key) {
-            st.ui.hide();
-            st.active = None;
-            return;
-        }
+        let show_text = !suggestions.is_empty() && !st.dismissed.contains(&key);
 
-        // Preserve currently cycled index if the same suggestion batch is still active
-        let selected_idx = st
-            .active
-            .as_ref()
-            .filter(|a| a.inline_start_x.is_none() && a.key == key && a.selected_idx < suggestions.len())
-            .map(|a| a.selected_idx)
-            .unwrap_or(0);
+        if show_text {
+            let selected_idx = st
+                .active
+                .as_ref()
+                .filter(|a| {
+                    a.inline_start_x.is_none() && a.key == key && a.selected_idx < suggestions.len()
+                })
+                .map(|a| a.selected_idx)
+                .unwrap_or(0);
 
-        if entry.conversation_id != "test" && st.shown_batches.insert(key.clone()) {
-            if st.shown_batches.len() > 256 {
-                st.shown_batches.clear();
-                st.shown_batches.insert(key.clone());
+            if entry.conversation_id != "test" && st.shown_batches.insert(key.clone()) {
+                if st.shown_batches.len() > 256 {
+                    st.shown_batches.clear();
+                    st.shown_batches.insert(key.clone());
+                }
+                newly_shown = true;
             }
-            newly_shown = true;
+
+            let text = suggestions[selected_idx].clone();
+            let total = suggestions.len();
+            let accept_key = st.user_config.parsed_accept_key();
+            st.ui.show(
+                mtm,
+                composer.rect,
+                &text,
+                accept_key,
+                selected_idx,
+                total,
+                None,
+                true,
+            );
+            if st.picker_ui.visible && st.user_config.stacked_picker && total > 1 {
+                st.picker_ui
+                    .show(mtm, composer.rect, &suggestions, selected_idx, false, dark);
+            } else {
+                st.picker_ui.hide();
+            }
+            st.active = Some(ActiveSuggestion {
+                pid,
+                rect: composer.rect,
+                conversation_id: entry.conversation_id.clone(),
+                project_key: entry.project_key.clone(),
+                insert_texts: suggestions.clone(),
+                suggestions,
+                inline_start_x: None,
+                typed_prefix: String::new(),
+                selected_idx,
+                key,
+                is_test: entry.conversation_id == "test",
+            });
+        } else {
+            st.ui.hide();
+            st.picker_ui.hide();
+            st.active = None;
         }
 
-        let text = suggestions[selected_idx].clone();
-        let total = suggestions.len();
-        let accept_key = st.user_config.parsed_accept_key();
-        st.ui.show(
-            mtm,
-            composer.rect,
-            &text,
-            accept_key,
-            selected_idx,
-            total,
-            None,
-            true,
-        );
-        st.active = Some(ActiveSuggestion {
-            pid,
-            rect: composer.rect,
-            insert_texts: suggestions.clone(),
-            suggestions,
-            inline_start_x: None,
-            typed_prefix: String::new(),
-            selected_idx,
-            key,
-            is_test: entry.conversation_id == "test",
-        });
+        if let Some(chip) = chip_opt {
+            st.action_chip_ui
+                .show(mtm, composer.rect, &chip, st.picker_ui.current_height, dark);
+            st.active_action = Some((composer.rect, chip));
+        } else {
+            st.action_chip_ui.hide();
+            st.active_action = None;
+        }
     });
 
     if newly_shown {
         std::thread::spawn(stats::record_shown);
+    }
+    if refresh_prefs {
+        prefs::refresh_if_open(mtm);
     }
 }
 
@@ -2059,8 +3092,7 @@ define_class!(
                 let any_running = ax::any_antigravity_pid().is_some();
                 STATE.with(|cell| {
                     if let Some(ref mut st) = *cell.borrow_mut() {
-                        st.ui.hide();
-                        st.active = None;
+                        st.hide_all_composer_overlays();
                         st.ax_rearm_attempts = 0;
                         st.last_window_title.clear();
                         if !any_running {
@@ -2091,8 +3123,8 @@ define_class!(
                     // Force fresh AXObserver + AXManualAccessibility after macOS sleep/wake
                     st.ax_observer = None;
                     st.ax_rearm_attempts = 0;
-                    st.ui.hide();
-                    st.active = None;
+                    st.hide_all_composer_overlays();
+                    st.dock_ui.hide();
                 }
             });
             daemon_log("wake detected; re-enabled event tap, reset AXObserver, scheduling worker pre-warm");
@@ -2107,6 +3139,82 @@ define_class!(
         #[unsafe(method(onDailyUpdateTimer:))]
         fn on_daily_update_timer(&self, _timer: &NSTimer) {
             trigger_update_check(false, false);
+        }
+
+        #[unsafe(method(onOpenGhostDock:))]
+        fn on_open_ghost_dock(&self, _sender: &NSMenuItem) {
+            let mtm = MainThreadMarker::from(self);
+            toggle_ghost_dock(mtm, true);
+        }
+
+        #[unsafe(method(onOpenPreferences:))]
+        fn on_open_preferences(&self, _sender: &NSMenuItem) {
+            let mtm = MainThreadMarker::from(self);
+            prefs::show_preferences(mtm, detect_dark_mode(mtm));
+        }
+
+        #[unsafe(method(onPickerRowClick:))]
+        fn on_picker_row_click(&self, sender: &NSButton) {
+            let tag = sender.tag();
+            if tag < 0 {
+                return;
+            }
+            let payload = STATE.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let st = borrow.as_mut()?;
+                accept_active_at_index(st, tag as usize, false)
+            });
+            if let Some(p) = payload {
+                if let Some(composer) = ax::inspect_composer(p.pid) {
+                    if ax::insert_into_composer(&composer, &p.insert_text) && p.first_accept {
+                        let full_text = p.full_text;
+                        let and_send = p.and_send;
+                        let conv_id = p.conv_id;
+                        let project_key = p.project_key;
+                        std::thread::spawn(move || {
+                            stats::record_accepted(&full_text, and_send);
+                            if !conv_id.is_empty() && conv_id != "test" {
+                                learning::record_accepted_offer(
+                                    &conv_id,
+                                    &full_text,
+                                    project_key.as_deref(),
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(onActionChipClick:))]
+        fn on_action_chip_click(&self, _sender: &NSButton) {
+            let path = STATE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .and_then(|st| st.active_action.as_ref().map(|(_, c)| c.path.clone()))
+            });
+            if let Some(p) = path {
+                let ok = dock::open_action_path(&p);
+                daemon_log(&format!("Direct action chip clicked (ok={}): {:?}", ok, p));
+            }
+        }
+
+        #[unsafe(method(onToggleStackedPicker:))]
+        fn on_toggle_stacked_picker(&self, _sender: &NSMenuItem) {
+            let mtm = MainThreadMarker::from(self);
+            update_config_live(mtm, |cfg| cfg.stacked_picker = !cfg.stacked_picker);
+        }
+
+        #[unsafe(method(onToggleDirectActionChip:))]
+        fn on_toggle_direct_action_chip(&self, _sender: &NSMenuItem) {
+            let mtm = MainThreadMarker::from(self);
+            update_config_live(mtm, |cfg| cfg.direct_action_chip = !cfg.direct_action_chip);
+        }
+
+        #[unsafe(method(onToggleGhostDock:))]
+        fn on_toggle_ghost_dock(&self, _sender: &NSMenuItem) {
+            let mtm = MainThreadMarker::from(self);
+            update_config_live(mtm, |cfg| cfg.ghost_dock = !cfg.ghost_dock);
         }
 
         #[unsafe(method(onTogglePause:))]
@@ -2168,7 +3276,7 @@ define_class!(
                     daemon_log(&format!("failed to launch 1-click update: {}", e));
                     send_macos_notification(
                         "agy-ghost-prompt",
-                        "Could not start updater — run `agy-ghost-prompt update` in Terminal.",
+                        "Could not start updater: run `agy-ghost-prompt update` in Terminal.",
                     );
                 }
             }
@@ -2388,9 +3496,17 @@ pub fn run_daemon() {
         obs
     });
 
+    let dark_initial = ui.dark_mode;
+    let picker_ui = PickerUI::new(mtm, &target);
+    let action_chip_ui = ActionChipUI::new(mtm, &target);
+    let dock_ui = DockUI::new(mtm, dark_initial);
+
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(DaemonState {
             ui,
+            picker_ui,
+            action_chip_ui,
+            dock_ui,
             status_bar: initial_status_bar,
             ghost_state: initial_state,
             state_mtime: initial_mtime,
@@ -2412,6 +3528,7 @@ pub fn run_daemon() {
             shown_batches: HashSet::new(),
             accepted_batches: HashSet::new(),
             active: None,
+            active_action: None,
             tap_port: tap,
             event_target: target,
             pending_timer: None,
@@ -2641,5 +3758,64 @@ mod tests {
         assert!((8..=15).contains(&count));
         assert!((12.0..=25.0).contains(&total));
         assert!(cold_start_rearm_delay(count).is_none());
+    }
+
+    #[test]
+    fn smart_inline_strips_lead_ins_and_matches_mid_sentence_keywords() {
+        let chat = vec![
+            "Perfetto, fai commit e push su main".to_string(),
+            "Great, now run cargo clippy --all-targets".to_string(),
+            "Apri la cartella Export_Deck_2026 così li guardo".to_string(),
+        ];
+        let history = vec!["Ottimo, aggiorna l'app via Homebrew".to_string()];
+
+        // Lead-in stripping on 2+ chars ("Perfetto, " skipped!)
+        let m1 = match_prefix_candidates("fai ", &chat, &history);
+        assert_eq!(m1.len(), 1);
+        assert_eq!(m1[0].suffix, "commit e push su main");
+        assert!(!m1[0].from_history);
+
+        // Double lead-in stripping ("Great, " + "now " doesn't break "run"; single strips "Great, ")
+        assert_eq!(
+            strip_conversational_lead_in("Perfetto, ora aggiorna Homebrew"),
+            Some("aggiorna Homebrew")
+        );
+
+        // Word-boundary mid-sentence keyword completion (3+ chars)
+        let m2 = match_prefix_candidates("commit", &chat, &history);
+        assert_eq!(m2.len(), 1);
+        assert_eq!(m2[0].suffix, " e push su main");
+
+        // Mid-word substring MUST NOT falsely trigger ("mmit" is not at a word boundary)
+        assert!(match_prefix_candidates("mmit", &chat, &history).is_empty());
+
+        // Lead-in-stripped history match on 3+ chars ("Ottimo, " skipped!)
+        let m3 = match_prefix_candidates("aggiorna", &chat, &history);
+        assert_eq!(m3.len(), 1);
+        assert_eq!(m3[0].suffix, " l'app via Homebrew");
+        assert!(m3[0].from_history);
+    }
+
+    #[test]
+    fn next_word_chunk_walks_unicode_text_smoothly() {
+        let mut rest = "Apri così il report finale";
+        let mut chunks = Vec::new();
+        while let Some(c) = next_word_chunk(rest) {
+            rest = &rest[c.len()..];
+            chunks.push(c);
+        }
+        assert_eq!(chunks, vec!["Apri ", "così ", "il ", "report ", "finale"]);
+        assert_eq!(next_word_chunk(" e push"), Some(" e ".to_string()));
+        assert_eq!(next_word_chunk(""), None);
+    }
+
+    #[test]
+    fn maps_macos_ansi_digit_keycodes_correctly() {
+        let mapped: Vec<usize> = [18, 19, 20, 21, 23, 22, 26, 28, 25]
+            .into_iter()
+            .map(|k| digit_index_from_keycode(k).unwrap())
+            .collect();
+        assert_eq!(mapped, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(digit_index_from_keycode(99).is_none());
     }
 }

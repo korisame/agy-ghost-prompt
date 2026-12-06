@@ -2,6 +2,32 @@
 
 All notable changes to `agy-ghost-prompt` are documented here.
 
+## [v0.5.0] - 2026-12-06
+
+### What's New
+- **Core Speed (parallel non-blocking worker pool + instant cancel)**:
+  - Replaced the single serial socket loop with a dedicated accept thread feeding a 2-slot `Condvar` worker pool (slot 0 pre-warms at login; slot 1 spawns on demand when multiple chats finish together; 0.0% idle CPU).
+  - Queue deduplication by `conversation_id` drops superseded pending turns automatically.
+  - `PreInvocation` (`clear`) now sends a non-blocking cancel signal over `worker.sock` to abort in-flight generations within ~150 ms instead of wasting 15-30 s on stale replies, and `ASK_TIMEOUT_SECS` is tightened from 25 s to 15 s.
+- **Direct Action Chip (`Option+O`, 0 AI turns)**:
+  - Pure-Rust extractor inspects the assistant's latest reply for verified existing local deliverables (export directories, `.pptx`, `.key`, `.pdf`, `.docx`, `.xlsx`, `.glb`, `.stl`, `.mp4`, `.html`, `.png`, `.md`, `.zip`, `.dmg`, `.app`, skipping plain source code and hidden/temp paths).
+  - Publishes immediately (<5 ms) while `agy` is still generating, floating a sleek clickable `↗ Open <name> · ⌥O` pill above the composer (automatically shifted above the stacked popover so they never collide).
+- **Smart Inline Completion + Word-by-Word Accept (`Option+→`)**:
+  - Strips up to two Italian/English conversational lead-ins (`"Perfetto, "`, `"Ok, "`, `"Ottimo, "`, `"Great, "`, `"Sure, "`, `"ora "`, etc.) on 2+ typed characters.
+  - Supports case-insensitive word-boundary mid-sentence matching on 3+ characters (typing `"commit"` inside `"Perfetto, fai commit e push su main"` ghosts `" e push su main"`).
+  - Press **`Option+→`** in empty or inline mode to accept one word at a time (Fish / Cursor style).
+- **Stacked 3-Option Popover**:
+  - Pressing `Shift+Tab`, `↓`, or `↑` opens a compact 3-row floating popover above the composer displaying all ranked options simultaneously, with instant **`1` / `2` / `3`** pick (on empty composer) and direct mouse click.
+- **Multi-Chat Ghost Dock (`Option+Shift+G`)**:
+  - Global Raycast-style native AppKit triage palette listing up to 9 ready conversations with live renamed titles from SQLite, relative age, ranked suggestion cycling (`←`/`→`/`Shift+Tab`), and deliverable indicators.
+  - `Return` switches Antigravity via sidebar `AXPress`, verifies the exact active chat title/`conversation_id` (zero cross-session leak risk), and pastes; `Option+Return` pastes and sends; `Tab` jumps without pasting; `1`..`9` jumps & pastes; `Option+O` opens the deliverable directly; `Option+P` opens Preferences. Also reachable via `agy-ghost-prompt dock`.
+- **Self-Learning Local Loop (`~/.cache/agy-ghost-prompt/learning.json`)**:
+  - 100% on-device memory separated by project bucket (Git repo name or normalized chat title) and detected language (`it` / `en` / `other`).
+  - Compares Tab-accepted suggestions against what you actually sent on the next turn to record exact accepted-then-edited lessons (`"suggested" -> "actual"`), tracks explicitly dismissed phrasings per project, and injects up to 3 other recent active chat titles as lightweight cross-chat hints.
+- **Native AppKit Preferences & Stats/Latency Window (`agy-ghost-prompt prefs`)**:
+  - Two-tab native macOS window (**Stats & Latency** + **Settings**) accessible from the Menu Bar, CLI (`agy-ghost-prompt prefs`), or Ghost Dock (`Option+P`).
+  - Displays 4 KPI cards (Acceptance Rate, Avg/p50/p95 Latency, Estimated Time Saved, Direct Opens & Reliability), a custom `NSBezierPath` bar chart of the last 48 generation latencies (color-coded fast/normal/slow with dashed average line), self-learning memory summary with recent edit lessons, live toggle switches, dropdowns, disabled-project editor, and reset buttons.
+
 ## [v0.4.4] - 2026-12-03
 
 ### Bug Fixes

@@ -62,8 +62,14 @@ pub struct UserConfig {
     pub accept_key: String,
     /// Enable Option+Tab to accept and immediately press Return to send
     pub accept_and_send: bool,
-    /// Fish-shell style inline suffix completion while typing a matching prefix
+    /// Fish-shell style inline suffix completion while typing a matching prefix or keyword
     pub inline_completion: bool,
+    /// Show stacked 3-option popover above composer when cycling suggestions (1/2/3 quick pick)
+    pub stacked_picker: bool,
+    /// Show direct action chip (Option+O) to open created local files/folders without an AI turn
+    pub direct_action_chip: bool,
+    /// Enable Multi-Chat Ghost Dock triage palette (Option+Shift+G)
+    pub ghost_dock: bool,
     /// Include compact Git repo status + recent tool failure pulse (<10ms) in prompt context
     pub workspace_context: bool,
     /// Show minimal macOS Menu Bar status icon (zero Dock icon, 0.0% idle CPU)
@@ -89,6 +95,9 @@ impl Default for UserConfig {
             accept_key: "tab".to_string(),
             accept_and_send: true,
             inline_completion: true,
+            stacked_picker: true,
+            direct_action_chip: true,
+            ghost_dock: true,
             workspace_context: true,
             show_menubar: true,
             auto_check_updates: true,

@@ -1,4 +1,5 @@
-use objc2_app_kit::NSWorkspace;
+use crate::state::{normalize_title, titles_match};
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 use std::time::Duration;
@@ -117,6 +118,7 @@ extern "C" {
         parameter: CFTypeRef,
         result: *mut CFTypeRef,
     ) -> AXError;
+    fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
     fn AXValueCreate(the_type: u32, value_ptr: *const c_void) -> CFTypeRef;
     fn AXValueGetValue(value: CFTypeRef, the_type: u32, value_ptr: *mut c_void) -> bool;
     fn AXObserverCreate(
@@ -395,6 +397,136 @@ pub fn any_antigravity_pid() -> Option<i32> {
         }
     }
     None
+}
+
+/// Brings Antigravity to the foreground cleanly using AppKit.
+#[allow(deprecated)]
+pub fn activate_antigravity(pid: i32) -> bool {
+    let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
+        return false;
+    };
+    app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps)
+}
+
+fn find_sidebar_nav(el: AXUIElementRef, depth: usize, visited: &mut usize) -> Option<OwnedAX> {
+    if depth > 24 || *visited > 600 {
+        return None;
+    }
+    *visited += 1;
+    if let Some(sub) = get_str_attr(el, "AXSubrole") {
+        if sub == "AXLandmarkNavigation" {
+            return Some(OwnedAX::retain(el));
+        }
+    }
+    if let Some(ch) = get_attr(el, "AXChildren") {
+        let n = unsafe { CFArrayGetCount(ch) }.min(30);
+        for i in 0..n {
+            let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
+            if !c.is_null() {
+                unsafe { CFRetain(c) };
+                let found = find_sidebar_nav(c, depth + 1, visited);
+                unsafe { CFRelease(c) };
+                if found.is_some() {
+                    unsafe { CFRelease(ch) };
+                    return found;
+                }
+            }
+        }
+        unsafe { CFRelease(ch) };
+    }
+    None
+}
+
+fn find_sidebar_chat_link(
+    el: AXUIElementRef,
+    target_norm: &str,
+    depth: usize,
+    visited: &mut usize,
+) -> Option<OwnedAX> {
+    if depth > 14 || *visited > 1500 {
+        return None;
+    }
+    *visited += 1;
+    let role = get_str_attr(el, "AXRole").unwrap_or_default();
+    if role == "AXLink" || role == "AXButton" {
+        let desc = get_str_attr(el, "AXDescription").unwrap_or_default();
+        let title = get_str_attr(el, "AXTitle").unwrap_or_default();
+        let cand = if !desc.is_empty() { desc } else { title };
+        let cand_norm = normalize_title(&cand);
+        if !cand_norm.is_empty() && titles_match(&cand_norm, target_norm) {
+            return Some(OwnedAX::retain(el));
+        }
+    }
+    if let Some(ch) = get_attr(el, "AXChildren") {
+        let n = unsafe { CFArrayGetCount(ch) }.min(120);
+        for i in 0..n {
+            let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
+            if !c.is_null() {
+                unsafe { CFRetain(c) };
+                let found = find_sidebar_chat_link(c, target_norm, depth + 1, visited);
+                unsafe { CFRelease(c) };
+                if found.is_some() {
+                    unsafe { CFRelease(ch) };
+                    return found;
+                }
+            }
+        }
+        unsafe { CFRelease(ch) };
+    }
+    None
+}
+
+/// Switches Antigravity to the conversation matching `target_title` by performing `AXPress`
+/// on its sidebar `AXLink` row inside `AXLandmarkNavigation`.
+pub fn switch_to_chat_by_title(pid: i32, target_title: &str) -> bool {
+    let target_norm = normalize_title(target_title);
+    if target_norm.is_empty() {
+        return false;
+    }
+    let _ = enable_manual_accessibility(pid);
+    let app = unsafe { AXUIElementCreateApplication(pid) };
+    if app.is_null() {
+        return false;
+    }
+    let win = get_attr(app, "AXFocusedWindow").or_else(|| {
+        let wins = get_attr(app, "AXWindows")?;
+        let first = if unsafe { CFArrayGetCount(wins) } > 0 {
+            let w = unsafe { CFArrayGetValueAtIndex(wins, 0) };
+            unsafe { CFRetain(w) };
+            Some(w)
+        } else {
+            None
+        };
+        unsafe { CFRelease(wins) };
+        first
+    });
+    let Some(win) = win else {
+        unsafe { CFRelease(app) };
+        return false;
+    };
+
+    let mut nav_visited = 0usize;
+    let nav = find_sidebar_nav(win, 0, &mut nav_visited);
+    let pressed = if let Some(nav_el) = nav {
+        let mut link_visited = 0usize;
+        if let Some(link) = find_sidebar_chat_link(nav_el.as_ptr(), &target_norm, 0, &mut link_visited)
+        {
+            let k_press = cfstr("AXPress");
+            let rc = unsafe { AXUIElementPerformAction(link.as_ptr(), k_press) };
+            unsafe { CFRelease(k_press) };
+            rc == K_AX_ERROR_SUCCESS
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    unsafe {
+        CFRelease(win);
+        CFRelease(app);
+    }
+    pressed
 }
 
 pub struct OwnedAXObserver {

@@ -1,8 +1,11 @@
 mod ax;
 mod config;
+mod dock;
 mod hook;
 mod install;
+mod learning;
 mod overlay;
+mod prefs;
 mod state;
 mod stats;
 mod update;
@@ -19,7 +22,9 @@ fn print_usage() {
          \x20 install                                Build app bundle, register hooks, and load LaunchAgent\n\
          \x20 uninstall                              Unload LaunchAgent, remove hooks and app bundle\n\
          \x20 update [--check]                       Check for and install the latest GitHub release\n\
-         \x20 stats [--reset]                        Show (or reset) local acceptance & latency stats\n\
+         \x20 prefs                                  Open the native Preferences & Stats window\n\
+         \x20 dock                                   Open the Multi-Chat Ghost Dock palette (Option+Shift+G)\n\
+         \x20 stats [--reset]                        Show (or reset) local stats & self-learning memory\n\
          \x20 hook                                   Antigravity Stop hook entrypoint (reads stdin JSON)\n\
          \x20 clear                                  Antigravity PreInvocation hook entrypoint\n\
          \x20 generate --conversation-id ID --transcript PATH\n\
@@ -37,13 +42,17 @@ fn run_status() {
     println!("AXIsProcessTrusted: {}", ax::is_trusted());
     println!("Config file: {}", config::config_path().display());
     println!(
-        "Config: model={} theme={} accept_key={} accept_and_send={} inline={} workspace={} menubar={} auto_update={} paused={} max_chars={} disabled_projects={:?}",
+        "Config: model={} theme={} accept_key={} accept_and_send={} inline={} picker={} action_chip={} dock={} workspace={} learn={} menubar={} auto_update={} paused={} max_chars={} disabled_projects={:?}",
         cfg.model,
         cfg.theme,
         cfg.accept_key,
         cfg.accept_and_send,
         cfg.inline_completion,
+        cfg.stacked_picker,
+        cfg.direct_action_chip,
+        cfg.ghost_dock,
         cfg.workspace_context,
+        cfg.personalize_style,
         cfg.show_menubar,
         cfg.auto_check_updates,
         cfg.paused,
@@ -149,15 +158,40 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "prefs" | "preferences" => {
+            if let Err(e) = state::send_ui_command("open_prefs") {
+                eprintln!("failed to open preferences: {}", e);
+                std::process::exit(1);
+            }
+            println!("Opening Preferences & Stats window...");
+        }
+        "dock" => {
+            if let Err(e) = state::send_ui_command("open_dock") {
+                eprintln!("failed to open Ghost Dock: {}", e);
+                std::process::exit(1);
+            }
+            println!("Opening Multi-Chat Ghost Dock...");
+        }
         "stats" => {
             if args.iter().any(|a| a == "--reset") {
                 if let Err(e) = stats::reset_stats() {
                     eprintln!("stats reset failed: {}", e);
                     std::process::exit(1);
                 }
-                println!("Local stats cleared.");
+                let _ = learning::reset_learning();
+                println!("Local stats and learned style memory cleared.");
             } else {
                 stats::print_stats();
+                let ls = learning::summary_snapshot();
+                println!(
+                    "Learned memory:        {} projects, {} anchors, {} edit lessons, {} avoided (verbatim={}, edited={})",
+                    ls.project_count,
+                    ls.preferred_count,
+                    ls.edit_lesson_count,
+                    ls.avoided_count,
+                    ls.verbatim_count,
+                    ls.edited_count
+                );
             }
         }
         "--version" | "-V" | "version" => {

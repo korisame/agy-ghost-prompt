@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_RECENT_ACCEPTED: usize = 24;
+const MAX_RECENT_LATENCIES: usize = 48;
 const MAX_STYLE_SNIPPET_CHARS: usize = 95;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -12,10 +13,18 @@ pub struct LocalStats {
     pub shown_count: u64,
     pub accepted_count: u64,
     pub accepted_and_sent_count: u64,
+    pub word_accepted_count: u64,
+    pub action_opened_count: u64,
+    pub dock_opened_count: u64,
     pub cycled_count: u64,
     pub dismissed_count: u64,
     pub generation_count: u64,
     pub total_generation_ms: u64,
+    pub timeout_count: u64,
+    pub cancelled_count: u64,
+    pub total_accepted_chars: u64,
+    /// Rolling window of recent generation durations in milliseconds (for Preferences chart)
+    pub recent_latencies_ms: Vec<u64>,
     /// Ring buffer of the user's most recently accepted prompts (100% local, used for tone/brevity matching)
     pub recent_accepted: Vec<String>,
 }
@@ -33,6 +42,40 @@ impl LocalStats {
         self.total_generation_ms.checked_div(self.generation_count)
     }
 
+    /// Returns `(p50_ms, p95_ms)` from the rolling latency ring buffer.
+    pub fn latency_percentiles_ms(&self) -> Option<(u64, u64)> {
+        if self.recent_latencies_ms.is_empty() {
+            return None;
+        }
+        let mut sorted = self.recent_latencies_ms.clone();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let p50 = sorted[(n - 1) / 2];
+        let p95_idx = ((n - 1) * 95).div_ceil(100).min(n - 1);
+        let p95 = sorted[p95_idx];
+        Some((p50, p95))
+    }
+
+    /// Conservative estimate of seconds saved: ~5 chars/sec typing + ~8s per zero-turn direct open.
+    pub fn estimated_secs_saved(&self) -> u64 {
+        let chars = if self.total_accepted_chars > 0 {
+            self.total_accepted_chars
+        } else {
+            self.accepted_count.saturating_mul(42)
+        };
+        (chars / 5).saturating_add(self.action_opened_count.saturating_mul(8))
+    }
+
+    pub fn push_latency(&mut self, duration_ms: u64) {
+        self.generation_count = self.generation_count.saturating_add(1);
+        self.total_generation_ms = self.total_generation_ms.saturating_add(duration_ms);
+        self.recent_latencies_ms.push(duration_ms);
+        if self.recent_latencies_ms.len() > MAX_RECENT_LATENCIES {
+            let excess = self.recent_latencies_ms.len() - MAX_RECENT_LATENCIES;
+            self.recent_latencies_ms.drain(..excess);
+        }
+    }
+
     pub fn push_accepted(&mut self, text: &str, sent: bool) {
         self.accepted_count = self.accepted_count.saturating_add(1);
         if sent {
@@ -42,6 +85,9 @@ impl LocalStats {
         if cleaned.is_empty() {
             return;
         }
+        self.total_accepted_chars = self
+            .total_accepted_chars
+            .saturating_add(cleaned.chars().count() as u64);
         let clipped: String = cleaned.chars().take(MAX_STYLE_SNIPPET_CHARS).collect();
         self.recent_accepted
             .retain(|existing| !existing.eq_ignore_ascii_case(&clipped));
@@ -110,10 +156,41 @@ pub fn record_dismissed() {
     });
 }
 
+pub fn record_word_accepted(chunk: &str) {
+    let len = chunk.chars().count() as u64;
+    mutate_stats(|st| {
+        st.word_accepted_count = st.word_accepted_count.saturating_add(1);
+        st.total_accepted_chars = st.total_accepted_chars.saturating_add(len);
+    });
+}
+
+pub fn record_action_opened() {
+    mutate_stats(|st| {
+        st.action_opened_count = st.action_opened_count.saturating_add(1);
+    });
+}
+
+pub fn record_dock_opened() {
+    mutate_stats(|st| {
+        st.dock_opened_count = st.dock_opened_count.saturating_add(1);
+    });
+}
+
+pub fn record_timeout() {
+    mutate_stats(|st| {
+        st.timeout_count = st.timeout_count.saturating_add(1);
+    });
+}
+
+pub fn record_cancelled() {
+    mutate_stats(|st| {
+        st.cancelled_count = st.cancelled_count.saturating_add(1);
+    });
+}
+
 pub fn record_generation(duration_ms: u64) {
     mutate_stats(|st| {
-        st.generation_count = st.generation_count.saturating_add(1);
-        st.total_generation_ms = st.total_generation_ms.saturating_add(duration_ms);
+        st.push_latency(duration_ms);
     });
 }
 
@@ -152,14 +229,33 @@ pub fn print_stats() {
         st.acceptance_rate_pct()
     );
     println!("  Accepted & sent:     {}", st.accepted_and_sent_count);
+    println!("  Words accepted:      {}", st.word_accepted_count);
+    println!("Direct actions opened: {}", st.action_opened_count);
+    println!("Ghost Dock opens:      {}", st.dock_opened_count);
     println!("Suggestions cycled:    {}", st.cycled_count);
     println!("Suggestions dismissed: {}", st.dismissed_count);
+    println!(
+        "Worker reliability:    {} timeouts, {} cancelled",
+        st.timeout_count, st.cancelled_count
+    );
     match st.avg_generation_ms() {
-        Some(ms) => println!(
-            "Avg generation time:   {:.2}s ({} runs)",
-            ms as f64 / 1000.0,
-            st.generation_count
-        ),
+        Some(ms) => {
+            if let Some((p50, p95)) = st.latency_percentiles_ms() {
+                println!(
+                    "Avg generation time:   {:.2}s ({} runs, recent p50 {:.2}s / p95 {:.2}s)",
+                    ms as f64 / 1000.0,
+                    st.generation_count,
+                    p50 as f64 / 1000.0,
+                    p95 as f64 / 1000.0
+                );
+            } else {
+                println!(
+                    "Avg generation time:   {:.2}s ({} runs)",
+                    ms as f64 / 1000.0,
+                    st.generation_count
+                );
+            }
+        }
         None => println!("Avg generation time:   n/a"),
     }
     if !st.recent_accepted.is_empty() {

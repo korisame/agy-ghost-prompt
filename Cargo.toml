@@ -1,6 +1,6 @@
 [package]
 name = "agy-ghost-prompt"
-version = "0.4.4"
+version = "0.5.0"
 edition = "2021"
 description = "Codex/Claude-style Tab-to-accept ghost follow-up prompt suggestions for Google Antigravity on macOS"
 license = "MIT"
@@ -26,6 +26,9 @@ objc2-app-kit = { version = "0.3", features = [
     "NSControl",
     "NSCell",
     "NSButton",
+    "NSPopUpButton",
+    "NSSegmentedControl",
+    "NSBezierPath",
     "NSParagraphStyle",
     "NSColor",
     "NSFont",

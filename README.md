@@ -26,16 +26,16 @@ Codex and Claude desktop apps predict your next prompt in grey ghost text inside
 
 ## Features
 
-- **2–3 ranked suggestions with instant cycling**: generates up to 3 distinct follow-ups in one `--json-schema` call (`1/3 · ⇥ Tab`, or compact `1/3 ⇥` on narrow split panes). Press **`Shift+Tab`** or **`↓` / `↑`** to cycle, **`Tab`** (or `→`) to insert, **`Backspace`** to restore ghost text when cleared back to empty, or **`Option+Tab`** to insert and send in one keystroke.
-- **Fish-shell inline typing completion**: start typing a prefix of any of the current chat's suggestions (1+ characters) or your recent accepted prompts (3+ characters) and the remaining suffix stays ghosted right after your cursor; hit `Tab` (or `Option+Tab`) to finish the line without re-inserting what you already typed.
-- **Workspace and Git pulse (lock-free)**: attaches a compact snapshot of your active Git repo (branch, commits ahead/behind, dirty filenames via `git --no-optional-locks`) plus any unresolved command failure from the latest turn so suggestions reference exact modified files and real errors instead of generic placeholders.
-- **Zero-polling, 0.0% idle CPU**: driven entirely by native macOS `AXObserver` (`AXFocusedUIElementChanged`, `AXTitleChanged`, `AXValueChanged`, `AXWindowMoved`, `AXWindowResized`), `NSWorkspace` activation/Space/wake notifications, and a kernel `kqueue` directory watcher.
-- **Native macOS UI**: click-through Cocoa `NSPanel` with a 120ms fade-in, transparent inline suffix alignment via macOS Accessibility caret bounds, multi-monitor and HiDPI coordinate mapping, automatic Light/Dark mode sync, and a monochrome **Menu Bar icon** with a quiet daily release check (`•` update dot + one-click **Install Now** upgrade for both Homebrew and standalone installs, plus live feature/model/theme/accept-key switchers and local stats).
-- **Fast (~1.5–2s) and sleep/wake resilient**: keeps a warm `agy --input-format stream-json` process (default `gemini-4-hydrogen-low`) behind a local Unix socket with per-request `req_id` correlation, 60-minute warm retention, and proactive background pre-warming on macOS wake.
-- **Clipboard-free insertion**: uses `CGEventKeyboardSetUnicodeString` to insert text directly into Electron/React without touching your clipboard or clipboard history.
-- **Instant language switching and local style matching**: anchors on your latest user message so switching languages (e.g. English/Italian) flips on turn 1, and optionally uses your last few locally accepted prompts to match your phrasing brevity (100% local, zero cloud telemetry).
-- **Per-conversation isolation**: resolves exact conversation titles from Antigravity's WAL-mode `conversation_summaries.db` (via native `libsqlite3` FFI with busy retries, LS RPC fallback, post-generation re-checks, and foreign-title guards), correlates every worker turn with a unique `req_id`, and skips subagent turns so concurrent chats stay isolated.
-- **Space, focus, and update safe**: checks `CGWindowListCopyWindowInfo` z-order (never floats over other apps or Spaces), hides while running, auto-rotates logs at 512 KB, and never touches `/Applications/Antigravity.app`.
+- **2-3 ranked suggestions + stacked 3-option popover**: generates up to 3 distinct follow-ups in one `--json-schema` call (`1/3 · ⇥ Tab`, or compact `1/3 ⇥` on narrow split panes). Press **`Shift+Tab`** or **`↓` / `↑`** to pop open all 3 options above the composer, **`1`/`2`/`3`** (or click) to pick directly, **`Tab`** to insert, **`Option+→`** to accept one word at a time, **`Backspace`** to restore when cleared, or **`Option+Tab`** to insert and send.
+- **Smart inline typing completion**: start typing a prefix (1+ chars), skip conversational lead-ins like `"Great, "` or `"Perfetto, "` (2+ chars), or type a mid-sentence keyword at a word boundary (3+ chars) across the current chat's suggestions or recent accepted prompts (3+ chars); the remaining suffix stays ghosted flush with your caret.
+- **Direct Action Chip (`Option+O`, zero AI turns)**: detects verified existing local deliverables referenced in the assistant's latest reply (export folders, PDFs, Keynote/PPTX decks, HTML reports, images, 3D models, archives) and shows a clickable `↗ Open <name> · ⌥O` pill within milliseconds while suggestions are still generating.
+- **Multi-Chat Ghost Dock (`Option+Shift+G`)**: global Raycast-style native AppKit palette listing all ready conversations across your workspace (`↑↓` select, `←→` cycle per chat, `Return` verify & paste via sidebar `AXPress`, `Option+Return` send, `Tab` jump only, `1-9` quick pick, `Option+O` open deliverable).
+- **Parallel warm worker pool + instant cancel**: runs a 2-slot non-blocking `agy --input-format stream-json` pool behind `worker.sock` with queue deduplication per chat and instant cancellation on `PreInvocation` when you send a newer message (0.0% idle CPU via `Condvar::wait`).
+- **Self-learning local loop (100% on-device)**: stores per-project, language-separated style anchors in `~/.cache/agy-ghost-prompt/learning.json`, learns from accepted-then-edited diffs between what you Tab-inserted and what you actually sent, avoids dismissed phrasings, and passes lightweight cross-chat active title hints.
+- **Workspace and Git pulse (lock-free)**: attaches a compact snapshot of your active Git repo (branch, commits ahead/behind, dirty filenames via `git --no-optional-locks`) plus any unresolved command failure from the latest turn.
+- **Native Preferences & Latency Chart (`agy-ghost-prompt prefs`)**: full native macOS window with acceptance KPIs, `p50`/`p95` metrics, a rolling 48-run latency bar chart, learned edit summary, and live hot-reloaded settings (even if you hide the Menu Bar icon).
+- **Zero-polling, 0.0% idle CPU**: driven entirely by native macOS `AXObserver`, `NSWorkspace` activation/Space/wake notifications (with post-reboot cold-launch re-arm backoff), and a kernel `kqueue` watcher.
+- **Per-conversation isolation & clipboard-free insertion**: resolves exact titles and renamed `conversation_id`s from WAL-mode `conversation_summaries.db`, enforces per-request `req_id` correlation, skips subagents, and inserts text via `CGEventKeyboardSetUnicodeString` without touching your clipboard.
 
 ---
 
@@ -87,10 +87,10 @@ agy-ghost-prompt install
 ```
 
 ### Option B: One-command install (Prebuilt macOS Universal Binary — no Rust needed)
-Downloads the signed-ready universal binary (`arm64` + `x86_64`) from [Release `v0.4.4`](https://github.com/korisame/agy-ghost-prompt/releases/tag/v0.4.4) and runs `install`:
+Downloads the signed-ready universal binary (`arm64` + `x86_64`) from [Release `v0.5.0`](https://github.com/korisame/agy-ghost-prompt/releases/tag/v0.5.0) and runs `install`:
 
 ```bash
-curl -fsSL https://github.com/korisame/agy-ghost-prompt/releases/download/v0.4.4/agy-ghost-prompt-v0.4.4-macos-universal.tar.gz \
+curl -fsSL https://github.com/korisame/agy-ghost-prompt/releases/download/v0.5.0/agy-ghost-prompt-v0.5.0-macos-universal.tar.gz \
   | tar -xz -C /tmp agy-ghost-prompt && /tmp/agy-ghost-prompt install && rm -f /tmp/agy-ghost-prompt
 ```
 
@@ -126,11 +126,14 @@ launchctl kickstart -k gui/$(id -u)/com.agy-ghost-prompt.daemon
 | Key | Action |
 | --- | --- |
 | `Tab` (or `→` if configured) | Insert the highlighted follow-up into the composer (does not auto-send) |
+| `Option+→` | Accept **one word at a time** (works in empty and inline completion modes) |
 | `Option+Tab` | Insert the highlighted follow-up **and send immediately** (`accept_and_send`) |
-| `Shift+Tab` or `↓` | Cycle to next suggestion (`1/3 → 2/3 → 3/3`) |
-| `↑` | Cycle to previous suggestion |
-| `Esc` | Dismiss suggestion for the current turn (or current inline prefix) |
-| Matching prefix | Keeps ghost-completing the remaining suffix inline (press `Tab` to finish) |
+| `Shift+Tab` or `↓` / `↑` | Cycle suggestions and reveal the **stacked 3-option popover** |
+| `1` / `2` / `3` | Instant-pick a suggestion while the stacked popover is open on an empty composer |
+| `Option+O` | Open the active **Direct Action Chip** file/folder directly in macOS (0 AI turns) |
+| `Option+Shift+G` | Toggle the **Multi-Chat Ghost Dock** triage palette from any app |
+| `Esc` | Dismiss suggestion for the current turn (or current inline prefix / Dock) |
+| Prefix or keyword | Keeps ghost-completing inline (skips `"Perfetto, "` / `"Great, "` and matches word boundaries) |
 | Any other character | Hides ghost text immediately and types normally |
 
 ---
@@ -148,6 +151,9 @@ Zero config is required. Customize via the Menu Bar icon or `~/.config/agy-ghost
   "accept_key": "tab",
   "accept_and_send": true,
   "inline_completion": true,
+  "stacked_picker": true,
+  "direct_action_chip": true,
+  "ghost_dock": true,
   "workspace_context": true,
   "show_menubar": true,
   "auto_check_updates": true,
@@ -165,7 +171,10 @@ Zero config is required. Customize via the Menu Bar icon or `~/.config/agy-ghost
 | `max_age_secs` | `604800` | Seconds before unused cached suggestions expire (default: 7 days; cleared immediately when you reply, accept, or dismiss). |
 | `accept_key` | `"tab"` | Key used to accept the ghost prompt: `"tab"`, `"right"` (Right Arrow), or `"both"`. |
 | `accept_and_send` | `true` | Enable `Option+Tab` to insert and immediately send the suggestion. |
-| `inline_completion` | `true` | Keep Fish-shell style inline suffix completion active while typing a matching prefix. |
+| `inline_completion` | `true` | Smart inline suffix completion while typing (prefix, lead-in stripping, and word-boundary keyword matching). |
+| `stacked_picker` | `true` | Show the stacked 3-option popover above the composer when cycling (`1`/`2`/`3` quick pick). |
+| `direct_action_chip` | `true` | Show the clickable `↗ Open <name> · ⌥O` pill for verified local deliverables mentioned in the latest reply. |
+| `ghost_dock` | `true` | Enable the global `Option+Shift+G` Multi-Chat Ghost Dock triage palette. |
 | `workspace_context` | `true` | Attach a compact lock-free Git repo + last failed command pulse to prompt generation. |
 | `show_menubar` | `true` | Show the minimal monochrome `⇥` Menu Bar icon (set `false` to hide completely). |
 | `auto_check_updates` | `true` | Quietly check GitHub Releases once every 24h, show a `•` dot on the Menu Bar icon, and offer 1-click **Install Now**. |
@@ -182,7 +191,9 @@ Zero config is required. Customize via the Menu Bar icon or `~/.config/agy-ghost
 agy-ghost-prompt install                         # Install app bundle, hooks, and LaunchAgent
 agy-ghost-prompt uninstall                       # Cleanly remove LaunchAgent, hooks, app, and cache
 agy-ghost-prompt update [--check]                # Verify SHA-256 and update to the latest GitHub release
-agy-ghost-prompt stats [--reset]                 # View local acceptance rate, avg latency, and style anchors
+agy-ghost-prompt prefs                           # Open the native Preferences & Stats/Latency window
+agy-ghost-prompt dock                            # Open the Multi-Chat Ghost Dock palette (Option+Shift+G)
+agy-ghost-prompt stats [--reset]                 # View (or reset) stats, latency percentiles, and learned memory
 agy-ghost-prompt status                          # Inspect Accessibility trust, config, composer, and state
 agy-ghost-prompt set-test "One" "Two" "Three"    # Push 1–3 test suggestions to the active chat
 ```

@@ -151,6 +151,8 @@ pub fn run_clear_hook() {
 
     if let Ok(input) = serde_json::from_str::<StopHookInput>(&buf) {
         if !input.conversation_id.is_empty() {
+            // Abort any in-flight generation for this conversation immediately
+            let _ = worker::try_cancel(&input.conversation_id);
             if let Ok(title) = resolve_conversation_title(&input.conversation_id) {
                 let _ = clear_suggestion(&input.conversation_id, title.as_deref());
             }
@@ -757,6 +759,108 @@ pub fn resolve_conversation_id_for_window_title(
     resolve_conversation_id_in_db(&db_path, window_title)
 }
 
+/// Returns up to `limit` other recently modified top-level conversation titles from SQLite
+/// (excluding `exclude_conv_id`), used as lightweight cross-chat reference hints.
+pub fn recent_other_conversation_titles(exclude_conv_id: &str, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Some(db_path) = conversation_summaries_db_path() else {
+        return Vec::new();
+    };
+    let db = match open_sqlite_with_timeout(&db_path, false, 50) {
+        Ok(d) => d,
+        Err(rc) if rc == SQLITE_READONLY || rc == SQLITE_CANTOPEN => {
+            match open_sqlite_with_timeout(&db_path, true, 50) {
+                Ok(d) => d,
+                Err(_) => return Vec::new(),
+            }
+        }
+        Err(_) => return Vec::new(),
+    };
+    let sql = CString::new(
+        "SELECT conversation_id, title FROM conversation_summaries \
+         WHERE title != '' AND nesting_depth = 0 AND parent_conversation_id = '' \
+         ORDER BY last_modified_time DESC LIMIT 16",
+    )
+    .unwrap();
+    let mut stmt: *mut c_void = ptr::null_mut();
+    if unsafe { sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) } != SQLITE_OK
+        || stmt.is_null()
+    {
+        unsafe { sqlite3_close(db) };
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    loop {
+        if unsafe { sqlite3_step(stmt) } != SQLITE_ROW {
+            break;
+        }
+        let cid = col_str(stmt, 0);
+        let title = col_str(stmt, 1);
+        if cid == exclude_conv_id || is_generic_window_title(&title) {
+            continue;
+        }
+        if !out.iter().any(|t: &String| t.eq_ignore_ascii_case(&title)) {
+            out.push(title);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    unsafe {
+        sqlite3_finalize(stmt);
+        sqlite3_close(db);
+    }
+    out
+}
+
+/// Fast read-only lookup of a conversation's latest live title from SQLite (for Ghost Dock display).
+pub fn live_title_for_conversation_fast(conversation_id: &str) -> Option<String> {
+    if conversation_id.is_empty() {
+        return None;
+    }
+    let db_path = conversation_summaries_db_path()?;
+    let db = match open_sqlite_with_timeout(&db_path, false, 40) {
+        Ok(d) => d,
+        Err(rc) if rc == SQLITE_READONLY || rc == SQLITE_CANTOPEN => {
+            open_sqlite_with_timeout(&db_path, true, 40).ok()?
+        }
+        Err(_) => return None,
+    };
+    let sql = CString::new(
+        "SELECT title FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+    )
+    .unwrap();
+    let mut stmt: *mut c_void = ptr::null_mut();
+    if unsafe { sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) } != SQLITE_OK
+        || stmt.is_null()
+    {
+        unsafe { sqlite3_close(db) };
+        return None;
+    }
+    let title = if let Ok(c_id) = CString::new(conversation_id) {
+        unsafe { sqlite3_bind_text(stmt, 1, c_id.as_ptr(), -1, SQLITE_TRANSIENT) };
+        if unsafe { sqlite3_step(stmt) } == SQLITE_ROW {
+            let t = col_str(stmt, 0);
+            if is_generic_window_title(&t) {
+                None
+            } else {
+                Some(t)
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    unsafe {
+        sqlite3_finalize(stmt);
+        sqlite3_close(db);
+    }
+    title
+}
+
 fn sqlite_title_belongs_to_other_conversation_once(
     db_path: &str,
     window_title: &str,
@@ -1021,7 +1125,7 @@ fn resolve_conversation_title_rpc(
 pub fn build_prompt(
     snap: &DialogueSnapshot,
     warm_session: bool,
-    style_examples: &[String],
+    learning_context: &str,
     workspace_pulse: Option<&str>,
     req_id: &str,
 ) -> String {
@@ -1035,19 +1139,6 @@ pub fn build_prompt(
     } else {
         snap.recent_user_messages.as_str()
     };
-    let style_line = if style_examples.is_empty() {
-        String::new()
-    } else {
-        let joined = style_examples
-            .iter()
-            .map(|s| format!("{:?}", s))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "- Style reference (past prompts this user liked — match their brevity/directness ONLY; never copy their topic or override the language rule): [{}]\n",
-            joined
-        )
-    };
     let (pulse_rule, pulse_block) = match workspace_pulse {
         Some(p) if !p.trim().is_empty() => (
             "- Ground suggestions in concrete details from <workspace_pulse> (exact modified files, unpushed commits, or failed command errors) when relevant rather than generic placeholders.\n",
@@ -1059,9 +1150,9 @@ pub fn build_prompt(
         "{}You are predicting the top 3 most likely next messages the USER will type into the chat composer right now, ranked from most likely (#1) to third most likely (#3), like Codex/Claude ghost-text autocomplete.\n\
          Rules:\n\
          - Echo req_id \"{}\" verbatim in the JSON \"req_id\" field.\n\
-         - Write every suggestion from the USER's perspective (an actionable command, direct answer/confirmation, or short follow-up question the user would send to the assistant — NEVER a question from the assistant to the user).\n\
+         - Write every suggestion from the USER's perspective (an actionable command, direct answer/confirmation, or short follow-up question the user would send to the assistant; NEVER a question from the assistant to the user).\n\
          - Make the 3 suggestions genuinely distinct: #1 = most likely immediate next action or direct answer; #2 = strong alternative or refinement; #3 = natural verification, diff check, or follow-up question.\n\
-         - CRITICAL LANGUAGE RULE: Look at the user's MOST RECENT message (\"{}\"). Write ALL suggestions STRICTLY in THAT EXACT language (e.g. if they just switched between Italian and English, switch immediately on this turn — even if earlier messages, code, or the assistant's reply use another language).\n\
+         - CRITICAL LANGUAGE RULE: Look at the user's MOST RECENT message (\"{}\"). Write ALL suggestions STRICTLY in THAT EXACT language (e.g. if they just switched between Italian and English, switch immediately on this turn, even if earlier messages, code, or the assistant's reply use another language).\n\
          {}{}\
          - Match the user's casual/direct tone. Each suggestion should be one concise line (4 to 14 words, max 95 characters), with no markdown or bullets.\n\
          - Respond ONLY with a raw JSON object matching {{\"req_id\":\"{}\",\"suggestions\":[\"...\",\"...\",\"...\"]}} (no prose, no code fences). If no natural follow-up exists, output {{\"req_id\":\"{}\",\"suggestions\":[]}}.\n{}\n\
@@ -1069,7 +1160,7 @@ pub fn build_prompt(
         prefix,
         req_id,
         lang_anchor,
-        style_line,
+        learning_context,
         pulse_rule,
         req_id,
         req_id,
@@ -1119,27 +1210,50 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
         return;
     };
 
+    if cfg.personalize_style {
+        crate::learning::observe_user_reply(
+            conversation_id,
+            &snap.latest_user_message,
+            snap.user_turn_count,
+        );
+    }
+
     let model = cfg.model.clone();
-    let style_examples = if cfg.personalize_style {
-        stats::recent_style_examples(3)
+    let uris = meta
+        .as_ref()
+        .map(|m| m.workspace_uris.as_str())
+        .unwrap_or("");
+    let project_id = meta
+        .as_ref()
+        .map(|m| m.project_id.as_str())
+        .unwrap_or("");
+    let ws = crate::workspace::collect_workspace_snapshot(
+        &[],
+        "",
+        uris,
+        transcript_path,
+        cfg.workspace_context,
+        cfg.direct_action_chip,
+    );
+    let project_key = crate::learning::normalize_project_key(
+        ws.repo_name.as_deref(),
+        pre_title.as_deref(),
+        project_id,
+    );
+    let lang = crate::learning::detect_language(&snap.latest_user_message);
+    let learning_context = if cfg.personalize_style {
+        let fallback = stats::recent_style_examples(12);
+        let other_chats = recent_other_conversation_titles(conversation_id, 3);
+        crate::learning::build_prompt_context(&project_key, lang, &fallback, &other_chats)
     } else {
-        Vec::new()
-    };
-    let workspace_pulse = if cfg.workspace_context {
-        let uris = meta
-            .as_ref()
-            .map(|m| m.workspace_uris.as_str())
-            .unwrap_or("");
-        crate::workspace::build_workspace_pulse(&[], "", uris, transcript_path)
-    } else {
-        None
+        String::new()
     };
     let req_id = next_request_id(conversation_id);
     let prompt = build_prompt(
         &snap,
         false,
-        &style_examples,
-        workspace_pulse.as_deref(),
+        &learning_context,
+        ws.pulse.as_deref(),
         &req_id,
     );
     let started = Instant::now();
@@ -1219,8 +1333,10 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
                 }
             };
 
-            if let Some(entry) = SuggestionEntry::from_suggestions(
+            if let Some(entry) = SuggestionEntry::from_parts(
                 suggestions.clone(),
+                ws.deliverables.clone(),
+                Some(project_key.clone()),
                 conversation_id.to_string(),
                 window_title.clone(),
                 now_secs(),
@@ -1228,9 +1344,19 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
                 if let Err(e) = save_suggestion(entry) {
                     append_log(&format!("save_suggestion error: {}", e));
                 } else {
+                    if cfg.personalize_style && !suggestions.is_empty() {
+                        crate::learning::record_offer(
+                            conversation_id,
+                            &project_key,
+                            lang,
+                            suggestions.clone(),
+                            snap.user_turn_count,
+                        );
+                    }
                     append_log(&format!(
-                        "saved {} suggestion(s) ({:?}): {:?}",
+                        "saved {} suggestion(s), {} action(s) ({:?}): {:?}",
                         suggestions.len(),
+                        ws.deliverables.len(),
                         window_title,
                         suggestions
                     ));
