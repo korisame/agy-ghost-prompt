@@ -2,6 +2,16 @@
 
 All notable changes to `agy-ghost-prompt` are documented here.
 
+## [v0.5.2] - 2026-12-06
+
+### Highlights
+- **Native macOS app icon (`AppIcon.icns`)**: embedded a custom Apple HIG continuous rounded-rect dark-mode icon (`⇥` Tab glyph with ice-cyan ghost trails) directly into the binary via `include_bytes!`. `agy-ghost-prompt install` writes `Contents/Resources/AppIcon.icns` and registers `CFBundleIconFile` so `System Settings -> Accessibility` and Finder show a crisp native icon at every scale (16px to 512px).
+- **Preferences Settings tab polish**: fixed minor right-edge clipping on the `Max Characters` inline hint label and removed raw Markdown backticks from the `Model (agy CLI)` label.
+- **Documentation, trust, and landing page**:
+  - Updated `README.md` with a refreshed `v0.5` animated `demo.gif`, 2x2 sanitized native screenshot gallery, stock vs Codex/Claude comparison table, real dogfooded metrics (`342` runs, `26.9%` acceptance, `0.0%` idle CPU), updated 2-slot warm worker architecture diagram, and Accessibility trust section.
+  - Added `SECURITY.md` documenting exact read-only and `AXUIElement` boundaries, plus structured GitHub issue templates (`bug.yml`, `feature.yml`, `config.yml`).
+  - Published the interactive dark editorial landing page in `docs/index.html` for GitHub Pages (`https://korisame.github.io/agy-ghost-prompt/`).
+
 ## [v0.5.1] - 2026-12-06
 
 ### Bug Fixes

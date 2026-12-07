@@ -1,0 +1,50 @@
+name: Bug report
+description: Report broken ghost overlay, worker timeout, or Accessibility issue
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please redact any private folder names or conversation titles before pasting logs.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Short description of the unexpected behavior and what you expected instead.
+      placeholder: After rebooting macOS, ghost text stops appearing until I restart the LaunchAgent.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Output of `agy-ghost-prompt --version`, macOS version, and chip (Apple Silicon or Intel).
+      placeholder: agy-ghost-prompt 0.5.2, macOS 15.x, Apple M3
+    validations:
+      required: true
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Install method
+      options:
+        - Homebrew (korisame/tap/agy-ghost-prompt)
+        - Prebuilt universal tarball
+        - Built from source (./install.sh)
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: Output of `agy-ghost-prompt status`
+      render: shell
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log tail (redacted)
+      description: Last 20 lines of `~/.cache/agy-ghost-prompt/daemon.log` or `hook.log`.
+      render: shell
+    validations:
+      required: false

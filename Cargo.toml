@@ -1,6 +1,6 @@
 [package]
 name = "agy-ghost-prompt"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 description = "Codex/Claude-style Tab-to-accept ghost follow-up prompt suggestions for Google Antigravity on macOS"
 license = "MIT"

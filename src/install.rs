@@ -9,6 +9,7 @@ use std::process::Command;
 const DEFAULT_BUNDLE_ID: &str = "com.agy-ghost-prompt.app";
 const DEFAULT_LAUNCHD_LABEL: &str = "com.agy-ghost-prompt.daemon";
 const HOOK_KEY: &str = "agy-ghost-prompt";
+const APP_ICON_ICNS: &[u8] = include_bytes!("../assets/AppIcon.icns");
 
 fn home_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").expect("HOME environment variable not set"))
@@ -261,14 +262,18 @@ pub fn run_install() -> Result<(), String> {
     // 2. Package ~/Applications/AgyGhostPrompt.app
     let app_dir = app_bundle_path();
     let macos_dir = app_dir.join("Contents").join("MacOS");
+    let resources_dir = app_dir.join("Contents").join("Resources");
     let plist_path = app_dir.join("Contents").join("Info.plist");
+    let icon_path = resources_dir.join("AppIcon.icns");
     let app_bin = macos_dir.join("agy-ghost-prompt");
 
     // Preserve any existing CFBundleIdentifier so macOS TCC Accessibility grants stay intact
     let bundle_id = existing_bundle_id(&plist_path).unwrap_or_else(|| DEFAULT_BUNDLE_ID.to_string());
 
     fs::create_dir_all(&macos_dir).map_err(|e| format!("mkdir app bundle: {}", e))?;
+    fs::create_dir_all(&resources_dir).map_err(|e| format!("mkdir app resources: {}", e))?;
     copy_executable_atomic(&exe, &app_bin)?;
+    fs::write(&icon_path, APP_ICON_ICNS).map_err(|e| format!("write AppIcon.icns: {}", e))?;
 
     let info_plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -281,6 +286,8 @@ pub fn run_install() -> Result<(), String> {
     <string>AgyGhostPrompt</string>
     <key>CFBundleExecutable</key>
     <string>agy-ghost-prompt</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>CFBundleShortVersionString</key>
@@ -517,6 +524,8 @@ mod tests {
         fs::set_permissions(&src, fs::Permissions::from_mode(0o555)).unwrap();
         fs::write(&dst, b"old-binary-v1").unwrap();
         fs::set_permissions(&dst, fs::Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(&APP_ICON_ICNS[..4], b"icns");
+        assert!(APP_ICON_ICNS.len() > 8192);
 
         copy_executable_atomic(&src, &dst).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"new-binary-v2");

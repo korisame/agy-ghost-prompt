@@ -645,7 +645,7 @@ impl PrefsWindow {
         };
 
         let row1_y = top_set - 185.0;
-        settings_container.addSubview(&make_row_label("Model (`agy` CLI)", row1_y));
+        settings_container.addSubview(&make_row_label("Model (agy CLI)", row1_y));
         let model_popup = NSPopUpButton::initWithFrame_pullsDown(
             mtm.alloc::<NSPopUpButton>(),
             NSRect::new(NSPoint::new(204.0, row1_y), NSSize::new(372.0, 26.0)),
@@ -701,7 +701,7 @@ impl PrefsWindow {
         settings_container.addSubview(&max_chars_field);
 
         let hint = NSTextField::labelWithString(
-            &NSString::from_str("30 to 300 chars (default 110) · ⌥→ accepts word by word"),
+            &NSString::from_str("30-300 chars (default 110) · ⌥→ accept word"),
             mtm,
         );
         hint.setFont(Some(&NSFont::systemFontOfSize(10.5)));

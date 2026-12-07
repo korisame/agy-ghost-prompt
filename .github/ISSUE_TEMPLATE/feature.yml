@@ -1,0 +1,26 @@
+name: Feature request
+description: Propose a workflow improvement or native macOS UX enhancement
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or workflow friction
+      description: Describe the step in your Antigravity workflow that feels slow or repetitive.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: How should it feel via keyboard, overlay, Dock, or Preferences? Keep 0.0% idle CPU in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Optional notes or workarounds you already tried.
+    validations:
+      required: false
