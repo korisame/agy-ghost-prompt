@@ -1,6 +1,6 @@
 use crate::ax::{self, AXObserverRef, AXUIElementRef, OwnedAXObserver, Rect};
 use crate::config::{config_path, load_config, save_config, AcceptKey, UserConfig};
-use crate::dock::{self, DockExecuteMode, DockUI};
+use crate::dock::{self, DockClickAction, DockExecuteMode, DockUI, DockUiEvent, ToastKind, ToastUI};
 use crate::learning;
 use crate::prefs;
 use crate::state::{
@@ -34,11 +34,25 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::process::Command;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 static UPDATE_CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static MAIN_RL_PTR: AtomicUsize = AtomicUsize::new(0);
+static WAKEUP_SRC_PTR: AtomicUsize = AtomicUsize::new(0);
+
+/// Wakes the daemon's main `CFRunLoop` from any background thread with zero idle polling.
+pub fn wake_main_loop() {
+    let rl = MAIN_RL_PTR.load(Ordering::Acquire) as CFRunLoopRef;
+    let src = WAKEUP_SRC_PTR.load(Ordering::Acquire) as CFRunLoopSourceRef;
+    if !rl.is_null() && !src.is_null() {
+        unsafe {
+            CFRunLoopSourceSignal(src);
+            CFRunLoopWakeUp(rl);
+        }
+    }
+}
 const UPDATE_POLL_INTERVAL_SECS: f64 = 21_600.0; // check cache timestamp every 6h; network at most 1x/24h
 const KOFI_URL: &str = "https://ko-fi.com/shaungori";
 
@@ -77,16 +91,21 @@ const KEYCODE_END: i64 = 119;
 const KEYCODE_PAGE_UP: i64 = 116;
 const KEYCODE_PAGE_DOWN: i64 = 121;
 const KEYCODE_D: i64 = 2;
+const KEYCODE_F: i64 = 3;
 const KEYCODE_H: i64 = 4;
 const KEYCODE_G: i64 = 5;
 const KEYCODE_Z: i64 = 6;
 const KEYCODE_X: i64 = 7;
 const KEYCODE_V: i64 = 9;
 const KEYCODE_W: i64 = 13;
+const KEYCODE_E: i64 = 14;
+const KEYCODE_R: i64 = 15;
 const KEYCODE_O: i64 = 31;
 const KEYCODE_U: i64 = 32;
 const KEYCODE_P: i64 = 35;
 const KEYCODE_K: i64 = 40;
+const KEYCODE_SLASH: i64 = 44;
+const KEYCODE_SPACE: i64 = 49;
 
 fn digit_index_from_keycode(keycode: i64) -> Option<usize> {
     match keycode {
@@ -1795,6 +1814,7 @@ struct DaemonState {
     picker_ui: PickerUI,
     action_chip_ui: ActionChipUI,
     dock_ui: DockUI,
+    toast_ui: ToastUI,
     status_bar: Option<StatusBarUI>,
     ghost_state: GhostState,
     state_mtime: Option<SystemTime>,
@@ -1852,19 +1872,148 @@ pub fn request_open_dock_from_ui() {
     }
 }
 
+pub fn request_toast_hide() {
+    STATE.with(|cell| {
+        if let Some(ref mut st) = *cell.borrow_mut() {
+            st.toast_ui.hide();
+        }
+    });
+}
+
 pub fn request_dock_click_dispatch() {
-    let Some(row_idx) = dock::take_pending_click_row() else {
+    let actions = dock::take_pending_click_actions();
+    if actions.is_empty() {
+        return;
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let chosen = STATE.with(|cell| {
+    let dark = detect_dark_mode(mtm);
+    let mut exec_queue: Vec<(dock::DockItem, DockExecuteMode)> = Vec::new();
+    let mut open_paths: Vec<String> = Vec::new();
+    let mut toasts: Vec<(String, ToastKind)> = Vec::new();
+
+    STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let st = borrow.as_mut()?;
-        let item = st.dock_ui.item_at(row_idx)?;
-        st.dock_ui.hide();
-        Some(item)
+        let Some(ref mut st) = *borrow else {
+            return;
+        };
+        for act in actions {
+            match act {
+                DockClickAction::HoverEnter(row) => {
+                    st.dock_ui.set_hovered_enter(row);
+                }
+                DockClickAction::HoverExit(row) => {
+                    st.dock_ui.set_hovered_exit(row);
+                }
+                DockClickAction::RowClick(row_idx) => {
+                    if row_idx != st.dock_ui.selected_row {
+                        st.dock_ui.select_row(mtm, row_idx);
+                    } else if let Some(item) = if st.dock_ui.editing {
+                        st.dock_ui.take_edited_item(mtm)
+                    } else {
+                        st.dock_ui.item_at(row_idx)
+                    } {
+                        st.dock_ui.hide();
+                        exec_queue.push((item, DockExecuteMode::Insert));
+                    }
+                }
+                DockClickAction::SelectSuggestion(s_idx) => {
+                    st.dock_ui.set_selected_suggestion(mtm, s_idx);
+                }
+                DockClickAction::PasteSelected => {
+                    let item = if st.dock_ui.editing {
+                        st.dock_ui.take_edited_item(mtm)
+                    } else {
+                        st.dock_ui.selected_item()
+                    };
+                    if let Some(item) = item {
+                        st.dock_ui.hide();
+                        exec_queue.push((item, DockExecuteMode::Insert));
+                    }
+                }
+                DockClickAction::SendSelected => {
+                    let item = if st.dock_ui.editing {
+                        st.dock_ui.take_edited_item(mtm)
+                    } else {
+                        st.dock_ui.selected_item()
+                    };
+                    if let Some(item) = item {
+                        st.dock_ui.hide();
+                        exec_queue.push((item, DockExecuteMode::InsertAndSend));
+                    }
+                }
+                DockClickAction::SendAndStaySelected => {
+                    let item = if st.dock_ui.editing {
+                        st.dock_ui.take_edited_item(mtm)
+                    } else {
+                        st.dock_ui.selected_item()
+                    };
+                    if let Some(item) = item {
+                        st.dock_ui.suspend_for_dispatch();
+                        exec_queue.push((item, DockExecuteMode::InsertAndStay));
+                    }
+                }
+                DockClickAction::EditSelected => {
+                    if st.dock_ui.editing {
+                        st.dock_ui.exit_edit_mode(mtm, true);
+                    } else {
+                        let _ = st.dock_ui.enter_edit_mode(mtm);
+                    }
+                }
+                DockClickAction::OpenActionSelected => {
+                    if let Some(act) = st
+                        .dock_ui
+                        .selected_item()
+                        .and_then(|i| i.current_action().cloned())
+                    {
+                        st.dock_ui.hide();
+                        open_paths.push(act.path);
+                    }
+                }
+                DockClickAction::QuickLookSelected => {
+                    if let Some((opened, label)) = st.dock_ui.toggle_quicklook_selected() {
+                        if opened {
+                            toasts.push((format!("Previewing {}", label.trim_start_matches("Open ")), ToastKind::Info));
+                        }
+                    }
+                }
+                DockClickAction::DismissSelected => {
+                    if let Some(title) = st.dock_ui.dismiss_selected(mtm) {
+                        st.ghost_state = load_state();
+                        st.state_mtime = fs::metadata(state_path())
+                            .ok()
+                            .and_then(|m| m.modified().ok());
+                        toasts.push((format!("Dismissed {}", title), ToastKind::Info));
+                    }
+                }
+                DockClickAction::ToggleRecentFilter => {
+                    let recent = st.dock_ui.toggle_recent_filter(mtm);
+                    toasts.push((
+                        if recent {
+                            "Showing chats from last 4h".to_string()
+                        } else {
+                            "Showing all ready chats".to_string()
+                        },
+                        ToastKind::Info,
+                    ));
+                }
+                DockClickAction::SearchChanged(q) => {
+                    st.dock_ui.update_search_query(mtm, q);
+                }
+            }
+        }
+        if let Some((msg, kind)) = toasts.pop() {
+            st.toast_ui.show(mtm, &msg, kind, dark);
+        }
     });
-    if let Some(item) = chosen {
-        dock::execute_dock_action(item, DockExecuteMode::Insert);
+
+    for (item, mode) in exec_queue {
+        dock::execute_dock_action(item, mode);
+    }
+    for path in open_paths {
+        let ok = dock::open_action_path(&path);
+        daemon_log(&format!("Direct action open (ok={}): {:?}", ok, path));
     }
 }
 
@@ -2128,6 +2277,7 @@ extern "C" fn event_tap_callback(
     let mut to_insert_word: Option<(i32, String)> = None;
     let mut to_open_action: Option<String> = None;
     let mut dock_exec: Option<(dock::DockItem, DockExecuteMode)> = None;
+    let mut dock_toast: Option<(String, ToastKind)> = None;
     let mut open_prefs_now = false;
     let mut dismissed_learning: Option<(String, String, Option<String>)> = None;
     let mut recheck_delay: Option<f64> = None;
@@ -2142,8 +2292,107 @@ extern "C" fn event_tap_callback(
 
         // 1. Multi-Chat Ghost Dock modal navigation (takes priority while open)
         if st.dock_ui.visible {
+            // Never intercept our own synthetic Unicode/Return events during InsertAndStay dispatch
+            if dock::is_exec_in_flight() {
+                return;
+            }
+            let is_return = keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER;
+            // 1a. Inline quick-edit mode (`E`): let regular typing pass straight to NSTextField
+            if st.dock_ui.editing {
+                if keycode == KEYCODE_ESCAPE && !has_mods {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        st.dock_ui.exit_edit_mode(mtm, true);
+                    }
+                    swallow = true;
+                } else if is_return && option_shift_only {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        if let Some(item) = st.dock_ui.take_edited_item(mtm) {
+                            st.dock_ui.suspend_for_dispatch();
+                            dock_exec = Some((item, DockExecuteMode::InsertAndStay));
+                        }
+                    }
+                    swallow = true;
+                } else if is_return && option_only {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        if let Some(item) = st.dock_ui.take_edited_item(mtm) {
+                            st.dock_ui.hide();
+                            dock_exec = Some((item, DockExecuteMode::InsertAndSend));
+                        }
+                    }
+                    swallow = true;
+                } else if is_return && !has_mods {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        if let Some(item) = st.dock_ui.take_edited_item(mtm) {
+                            st.dock_ui.hide();
+                            dock_exec = Some((item, DockExecuteMode::Insert));
+                        }
+                    }
+                    swallow = true;
+                }
+                return;
+            }
+
+            // 1b. Live search filter mode (`/` or `Cmd+F`): let typing hit search NSTextField
+            if st.dock_ui.searching {
+                if keycode == KEYCODE_ESCAPE && !has_mods {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        if !st.dock_ui.clear_or_exit_search(mtm) {
+                            st.dock_ui.hide();
+                        }
+                    }
+                    swallow = true;
+                } else if keycode == KEYCODE_DOWN && !has_mods {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        st.dock_ui.move_selection(mtm, 1);
+                    }
+                    swallow = true;
+                } else if keycode == KEYCODE_UP && !has_mods {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        st.dock_ui.move_selection(mtm, -1);
+                    }
+                    swallow = true;
+                } else if keycode == KEYCODE_TAB && shift_only {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        st.dock_ui.cycle_selected_suggestion(mtm, 1);
+                    }
+                    swallow = true;
+                } else if is_return && option_shift_only {
+                    if let Some(item) = st.dock_ui.selected_item() {
+                        st.dock_ui.suspend_for_dispatch();
+                        dock_exec = Some((item, DockExecuteMode::InsertAndStay));
+                    }
+                    swallow = true;
+                } else if is_return && option_only {
+                    if let Some(item) = st.dock_ui.selected_item() {
+                        st.dock_ui.hide();
+                        dock_exec = Some((item, DockExecuteMode::InsertAndSend));
+                    }
+                    swallow = true;
+                } else if is_return && !has_mods {
+                    if let Some(item) = st.dock_ui.selected_item() {
+                        st.dock_ui.hide();
+                        dock_exec = Some((item, DockExecuteMode::Insert));
+                    }
+                    swallow = true;
+                } else if keycode == KEYCODE_TAB && !has_mods {
+                    if let Some(item) = st.dock_ui.selected_item() {
+                        st.dock_ui.hide();
+                        dock_exec = Some((item, DockExecuteMode::FocusOnly));
+                    }
+                    swallow = true;
+                }
+                return;
+            }
+
+            // 1c. Standard non-activating command palette navigation
             if keycode == KEYCODE_ESCAPE && !has_mods {
-                st.dock_ui.hide();
+                if !st.dock_ui.search_query.is_empty() {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        let _ = st.dock_ui.clear_or_exit_search(mtm);
+                    }
+                } else {
+                    st.dock_ui.hide();
+                }
                 swallow = true;
             } else if keycode == KEYCODE_DOWN && !has_mods {
                 if let Some(mtm) = MainThreadMarker::new() {
@@ -2157,18 +2406,28 @@ extern "C" fn event_tap_callback(
                 swallow = true;
             } else if (keycode == KEYCODE_RIGHT && !has_mods) || (keycode == KEYCODE_TAB && shift_only)
             {
-                st.dock_ui.cycle_selected_suggestion(1);
+                if let Some(mtm) = MainThreadMarker::new() {
+                    st.dock_ui.cycle_selected_suggestion(mtm, 1);
+                }
                 swallow = true;
             } else if keycode == KEYCODE_LEFT && !has_mods {
-                st.dock_ui.cycle_selected_suggestion(-1);
+                if let Some(mtm) = MainThreadMarker::new() {
+                    st.dock_ui.cycle_selected_suggestion(mtm, -1);
+                }
                 swallow = true;
-            } else if (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER) && option_only {
+            } else if is_return && option_shift_only {
+                if let Some(item) = st.dock_ui.selected_item() {
+                    st.dock_ui.suspend_for_dispatch();
+                    dock_exec = Some((item, DockExecuteMode::InsertAndStay));
+                }
+                swallow = true;
+            } else if is_return && option_only {
                 if let Some(item) = st.dock_ui.selected_item() {
                     st.dock_ui.hide();
                     dock_exec = Some((item, DockExecuteMode::InsertAndSend));
                 }
                 swallow = true;
-            } else if (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER) && !has_mods {
+            } else if is_return && !has_mods {
                 if let Some(item) = st.dock_ui.selected_item() {
                     st.dock_ui.hide();
                     dock_exec = Some((item, DockExecuteMode::Insert));
@@ -2180,12 +2439,82 @@ extern "C" fn event_tap_callback(
                     dock_exec = Some((item, DockExecuteMode::FocusOnly));
                 }
                 swallow = true;
-            } else if keycode == KEYCODE_O && option_only {
-                if let Some(item) = st.dock_ui.selected_item() {
-                    if let Some(act) = item.action {
-                        st.dock_ui.hide();
-                        to_open_action = Some(act.path);
+            } else if keycode == KEYCODE_E && !has_mods {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    let _ = st.dock_ui.enter_edit_mode(mtm);
+                }
+                swallow = true;
+            } else if (keycode == KEYCODE_SLASH && !has_mods) || (keycode == KEYCODE_F && cmd_only)
+            {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    st.dock_ui.enter_search_mode(mtm);
+                }
+                swallow = true;
+            } else if keycode == KEYCODE_F && !has_mods {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    let recent = st.dock_ui.toggle_recent_filter(mtm);
+                    dock_toast = Some((
+                        if recent {
+                            "Showing chats from last 4h".to_string()
+                        } else {
+                            "Showing all ready chats".to_string()
+                        },
+                        ToastKind::Info,
+                    ));
+                }
+                swallow = true;
+            } else if keycode == KEYCODE_R && !has_mods {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    match st.dock_ui.regenerate_selected(mtm) {
+                        Ok(title) => {
+                            dock_toast = Some((format!("Regenerating {}...", title), ToastKind::Info));
+                        }
+                        Err(err) => {
+                            dock_toast = Some((err, ToastKind::Warning));
+                        }
                     }
+                }
+                swallow = true;
+            } else if (keycode == KEYCODE_BACKSPACE || keycode == KEYCODE_FORWARD_DELETE)
+                && !has_mods
+            {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    if let Some(title) = st.dock_ui.dismiss_selected(mtm) {
+                        st.ghost_state = load_state();
+                        st.state_mtime = fs::metadata(state_path())
+                            .ok()
+                            .and_then(|m| m.modified().ok());
+                        dock_toast = Some((format!("Dismissed {}", title), ToastKind::Info));
+                    }
+                }
+                swallow = true;
+            } else if keycode == KEYCODE_SPACE && !has_mods {
+                if let Some((opened, label)) = st.dock_ui.toggle_quicklook_selected() {
+                    if opened {
+                        dock_toast = Some((
+                            format!("Previewing {}", label.trim_start_matches("Open ")),
+                            ToastKind::Info,
+                        ));
+                    }
+                } else {
+                    dock_toast = Some(("No file to preview on this chat".to_string(), ToastKind::Info));
+                }
+                swallow = true;
+            } else if keycode == KEYCODE_O && option_shift_only {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    if let Some(label) = st.dock_ui.cycle_selected_action(mtm) {
+                        dock_toast = Some((format!("Selected {}", label), ToastKind::Info));
+                    }
+                }
+                swallow = true;
+            } else if keycode == KEYCODE_O && option_only {
+                if let Some(act) = st
+                    .dock_ui
+                    .selected_item()
+                    .and_then(|i| i.current_action().cloned())
+                {
+                    st.dock_ui.hide();
+                    to_open_action = Some(act.path);
                 }
                 swallow = true;
             } else if keycode == KEYCODE_P && option_only {
@@ -2435,6 +2764,16 @@ extern "C" fn event_tap_callback(
             prefs::show_preferences(mtm, detect_dark_mode(mtm));
         }
     }
+    if let Some((msg, kind)) = dock_toast {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let dark = detect_dark_mode(mtm);
+            STATE.with(|cell| {
+                if let Some(ref mut st) = *cell.borrow_mut() {
+                    st.toast_ui.show(mtm, &msg, kind, dark);
+                }
+            });
+        }
+    }
     if let Some((item, mode)) = dock_exec {
         dock::execute_dock_action(item, mode);
     }
@@ -2632,9 +2971,68 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         // Reload state.json if mtime changed
         let sp = state_path();
         let st_mtime = fs::metadata(&sp).ok().and_then(|m| m.modified().ok());
-        if st.state_mtime != st_mtime {
+        let state_changed = st.state_mtime != st_mtime;
+        if state_changed {
             st.ghost_state = load_state();
             st.state_mtime = st_mtime;
+            if st.dock_ui.visible {
+                let dark = detect_dark_mode(mtm);
+                let finished = st.dock_ui.reload_preserving_selection(
+                    mtm,
+                    &st.ghost_state,
+                    st.user_config.max_age_secs,
+                    dark,
+                );
+                if let Some(title) = finished.first() {
+                    st.toast_ui
+                        .show(mtm, &format!("Updated replies for {}", title), ToastKind::Success, dark);
+                }
+            }
+        }
+
+        // Process any cross-thread Ghost Dock UI events (toasts, auto-remove, Send & Stay)
+        let pending_events = dock::drain_ui_events();
+        if !pending_events.is_empty() {
+            let dark = detect_dark_mode(mtm);
+            for ev in pending_events {
+                match ev {
+                    DockUiEvent::ShowToast { text, kind } => {
+                        st.toast_ui.show(mtm, &text, kind, dark);
+                    }
+                    DockUiEvent::RemoveSent {
+                        conversation_id,
+                        title,
+                        toast,
+                        stay_open,
+                    } => {
+                        st.ghost_state = load_state();
+                        st.state_mtime = fs::metadata(state_path())
+                            .ok()
+                            .and_then(|m| m.modified().ok());
+                        let rem = st.dock_ui.remove_conversation(mtm, &conversation_id, &title);
+                        if stay_open {
+                            if rem == 0 {
+                                st.dock_ui.hide();
+                                st.toast_ui.show(mtm, "All caught up", ToastKind::Success, dark);
+                            } else {
+                                st.dock_ui.bring_to_front();
+                                st.toast_ui.show(
+                                    mtm,
+                                    &format!("{} ({} left)", toast, rem),
+                                    ToastKind::Success,
+                                    dark,
+                                );
+                            }
+                        } else {
+                            st.toast_ui.show(mtm, &toast, ToastKind::Success, dark);
+                        }
+                    }
+                    DockUiEvent::RefocusDockAfterStay { toast, kind } => {
+                        st.dock_ui.bring_to_front();
+                        st.toast_ui.show(mtm, &toast, kind, dark);
+                    }
+                }
+            }
         }
 
         // Reload config.json if mtime changed
@@ -3440,6 +3838,8 @@ pub fn run_daemon() {
     unsafe {
         CFRunLoopAddSource(main_rl, wakeup_src, kCFRunLoopCommonModes);
     }
+    MAIN_RL_PTR.store(main_rl as usize, Ordering::Release);
+    WAKEUP_SRC_PTR.store(wakeup_src as usize, Ordering::Release);
 
     let target = EventTarget::new(mtm);
     let nc = NSWorkspace::sharedWorkspace().notificationCenter();
@@ -3519,6 +3919,7 @@ pub fn run_daemon() {
     let picker_ui = PickerUI::new(mtm, &target);
     let action_chip_ui = ActionChipUI::new(mtm, &target);
     let dock_ui = DockUI::new(mtm, dark_initial);
+    let toast_ui = ToastUI::new(mtm, dark_initial);
 
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(DaemonState {
@@ -3526,6 +3927,7 @@ pub fn run_daemon() {
             picker_ui,
             action_chip_ui,
             dock_ui,
+            toast_ui,
             status_bar: initial_status_bar,
             ghost_state: initial_state,
             state_mtime: initial_mtime,

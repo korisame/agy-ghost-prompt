@@ -676,6 +676,13 @@ fn process_job(slot: usize, warm: &mut Option<WarmAgy>, queue: &SharedQueue, ite
         learning::normalize_project_key(ws.repo_name.as_deref(), pre_title.as_deref(), project_id);
 
     // 0ms fast-path: publish verified Direct Action Chip immediately while `agy` thinks!
+    let assistant_snippet =
+        crate::hook::clean_assistant_snippet(&snap.latest_assistant_message, 190);
+    let attention_kind = crate::hook::detect_attention_kind(
+        &snap.latest_assistant_message,
+        ws.pulse.as_deref(),
+        !ws.deliverables.is_empty(),
+    );
     if cfg.direct_action_chip && !ws.deliverables.is_empty() {
         if let Some(ref title) = pre_title {
             if !is_generic_window_title(title) && !is_cancelled() {
@@ -686,7 +693,14 @@ fn process_job(slot: usize, warm: &mut Option<WarmAgy>, queue: &SharedQueue, ite
                     job.conversation_id.clone(),
                     Some(title.clone()),
                     now_secs(),
-                ) {
+                )
+                .map(|e| {
+                    e.with_context(
+                        assistant_snippet.clone(),
+                        attention_kind,
+                        Some(job.transcript_path.clone()),
+                    )
+                }) {
                     let _ = save_suggestion(fast_entry);
                 }
             }
@@ -851,7 +865,14 @@ fn process_job(slot: usize, warm: &mut Option<WarmAgy>, queue: &SharedQueue, ite
         job.conversation_id.clone(),
         window_title.clone(),
         now_secs(),
-    ) {
+    )
+    .map(|e| {
+        e.with_context(
+            assistant_snippet,
+            attention_kind,
+            Some(job.transcript_path.clone()),
+        )
+    }) {
         if let Err(e) = save_suggestion(entry) {
             append_log(&format!("save_suggestion error: {}", e));
         } else {

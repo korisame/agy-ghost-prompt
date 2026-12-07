@@ -2,6 +2,22 @@
 
 All notable changes to `agy-ghost-prompt` are documented here.
 
+## [v0.6.0] - 2026-12-07
+
+### Highlights: Ghost Dock 2.0 (Liquid Glass Multi-Agent Triage)
+- **Native macOS vibrancy (`NSVisualEffectView`)**: replaced the opaque `NSBox` panel with a true translucent `HUDWindow` / `Popover` glass backdrop (`680px` wide, `14px` rounded corners, explicit dark/light `NSAppearance`, crisp `110ms` fade-in).
+- **Expanded selected row inspector**: unselected rows stay sleek and compact (`50px`), while the focused row expands dynamically to display:
+  - A **1-2 line preview of the agent's last reply** (persisted on new turns plus `<1ms` 64 KB tail backfill for older `state.json` entries).
+  - The **full unwrapped follow-up suggestion** (up to 3 lines, no mid-sentence truncation).
+  - Clickable **`1 / 2 / 3` suggestion pills** and compact **SF Symbol action buttons** (`Paste`, `Send`, `Next`, `Edit`, `View`, `Open`, `Dismiss`).
+- **Send & Stay batch triage (`⌥⇧↵`) + auto-clear**: sends the selected reply, removes the handled row from both the live Dock and `state.json`, advances to the next waiting chat, and closes automatically with `"All caught up"` once cleared. Regular `⌥↵` also auto-removes the sent entry.
+- **Inline Quick-Edit (`E`)**: turns the selected suggestion into a native focused `NSTextField` right inside Ghost Dock (with full macOS cursor movement, accents, and IME), then `↵` Paste, `⌥↵` Send, `⌥⇧↵` Send & Next, or `Esc` to cancel.
+- **Live fuzzy search (`/` or `⌘F`) & freshness filter (`F`)**: filter chats by title, project key, agent snippet, reply text, or deliverable name; toggle between `All` and `Recent <4h`; header surfaces fresh vs older counts plus live running top-level agents from read-only SQLite (`0.0%` idle CPU).
+- **Attention badges (`! Error`, `? Question`, `↗ File`, `● Running`)**: lightweight classifier highlights blocked, questioning, or deliverable-ready agents at a glance.
+- **Spacebar QuickLook (`Space`) & multi-file cycling (`⌥⇧O`)**: preview generated PDFs, images, HTML, or Markdown via managed `/usr/bin/qlmanage -p` (cleanly terminated on toggle or close), and cycle multiple deliverables per chat.
+- **In-place regeneration (`R`) & dismiss (`⌫`)**: request 3 fresh suggestions from the warm worker socket without leaving Ghost Dock (auto-refreshes live via `kqueue` when ready), or clear stale chats with `⌫`.
+- **Hover tracking, context-aware footer, & floating `ToastUI`**: `NSTrackingArea` row hover highlight, footer shortcuts trimmed dynamically to what applies, and translucent status toasts (`Sent to ...`, `Draft kept`, `Updated replies`, `Chat not found`).
+
 ## [v0.5.3] - 2026-12-07
 
 ### Bug Fixes

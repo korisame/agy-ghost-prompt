@@ -21,6 +21,14 @@ pub struct ActionChip {
     pub is_dir: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionKind {
+    Error,
+    Question,
+    Deliverable,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SuggestionEntry {
     /// Primary suggestion (always kept in sync with `suggestions[0]` for backward compatibility)
@@ -34,6 +42,15 @@ pub struct SuggestionEntry {
     /// Optional project bucket key used by the local self-learning feedback loop
     #[serde(default)]
     pub project_key: Option<String>,
+    /// Optional compact 1-2 line summary of the assistant's latest reply (shown in Ghost Dock)
+    #[serde(default)]
+    pub last_assistant_snippet: Option<String>,
+    /// Optional lightweight attention badge (`error`, `question`, `deliverable`)
+    #[serde(default)]
+    pub attention: Option<AttentionKind>,
+    /// Optional source transcript path (enables instant in-place `R` regeneration in Ghost Dock)
+    #[serde(default)]
+    pub transcript_path: Option<String>,
     pub conversation_id: String,
     pub window_title: Option<String>,
     pub updated_at: u64,
@@ -70,10 +87,29 @@ impl SuggestionEntry {
             suggestions,
             actions,
             project_key,
+            last_assistant_snippet: None,
+            attention: None,
+            transcript_path: None,
             conversation_id,
             window_title,
             updated_at,
         })
+    }
+
+    pub fn with_context(
+        mut self,
+        last_assistant_snippet: Option<String>,
+        attention: Option<AttentionKind>,
+        transcript_path: Option<String>,
+    ) -> Self {
+        self.last_assistant_snippet = last_assistant_snippet
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.attention = attention;
+        self.transcript_path = transcript_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
     }
 
     /// Returns all non-empty suggestions in ranked order (at least 1 if entry has text suggestions).
@@ -97,6 +133,14 @@ impl SuggestionEntry {
 
     pub fn primary_existing_action(&self) -> Option<&ActionChip> {
         self.actions.iter().find(|a| Path::new(&a.path).exists())
+    }
+
+    pub fn existing_actions(&self) -> Vec<ActionChip> {
+        self.actions
+            .iter()
+            .filter(|a| Path::new(&a.path).exists())
+            .cloned()
+            .collect()
     }
 }
 

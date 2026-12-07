@@ -3,7 +3,7 @@ use crate::config::load_config;
 use crate::state::{
     append_rotated_log, cache_dir, clear_suggestion, is_generic_window_title,
     known_title_for_conversation, load_state, normalize_title, now_secs, save_suggestion,
-    title_belongs_to_other_conversation, titles_match_window, SuggestionEntry,
+    title_belongs_to_other_conversation, titles_match_window, AttentionKind, SuggestionEntry,
 };
 use crate::stats;
 use crate::worker::{self, WorkerJob};
@@ -253,14 +253,201 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 pub struct DialogueSnapshot {
     pub dialogue: String,
     pub latest_user_message: String,
+    pub latest_assistant_message: String,
     pub recent_user_messages: String,
     pub user_turn_count: usize,
+}
+
+/// Strips markdown clutter/links/code fences into a crisp single-paragraph preview (for Ghost Dock).
+pub fn clean_assistant_snippet(raw: &str, max_chars: usize) -> Option<String> {
+    if raw.trim().is_empty() || max_chars == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || t.is_empty() || t.starts_with("|--") || t.starts_with("---") {
+            continue;
+        }
+        // Strip leading headings, bullets, blockquotes
+        let stripped = t
+            .trim_start_matches('#')
+            .trim_start_matches('>')
+            .trim_start_matches(['-', '*', '+'])
+            .trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        // Simplify markdown links `[label](url)` -> `label`
+        let mut flat = String::with_capacity(stripped.len());
+        let bytes = stripped.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'[' {
+                if let Some(rel_close) = stripped[i + 1..].find("](") {
+                    let label_end = i + 1 + rel_close;
+                    if let Some(rel_paren) = stripped[label_end + 2..].find(')') {
+                        flat.push_str(&stripped[i + 1..label_end]);
+                        i = label_end + 2 + rel_paren + 1;
+                        continue;
+                    }
+                }
+            }
+            if let Some(ch) = stripped[i..].chars().next() {
+                if ch != '`' && ch != '*' {
+                    flat.push(ch);
+                }
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let compact: String = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !compact.is_empty() {
+            parts.push(compact);
+            if parts.iter().map(|p| p.chars().count()).sum::<usize>() >= max_chars + 40 {
+                break;
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join(" · ");
+    let clean = joined.trim();
+    if clean.is_empty() {
+        None
+    } else if clean.chars().count() <= max_chars {
+        Some(clean.to_string())
+    } else {
+        let mut out: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+        if let Some(sp) = out.rfind(' ') {
+            if sp > max_chars / 2 {
+                out.truncate(sp);
+            }
+        }
+        out.push('…');
+        Some(out)
+    }
+}
+
+/// Lightweight classifier surfacing urgent conversation states inside Ghost Dock.
+pub fn detect_attention_kind(
+    assistant_reply: &str,
+    workspace_pulse: Option<&str>,
+    has_deliverables: bool,
+) -> Option<AttentionKind> {
+    if let Some(pulse) = workspace_pulse {
+        let p = pulse.to_ascii_lowercase();
+        if p.contains("unresolved failure")
+            || p.contains("exit code")
+            || p.contains("exited with code")
+            || p.contains("failed:")
+        {
+            return Some(AttentionKind::Error);
+        }
+    }
+    let trimmed = assistant_reply.trim();
+    if !trimmed.is_empty() {
+        let tail: String = trimmed
+            .chars()
+            .rev()
+            .take(420)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let low = tail.to_ascii_lowercase();
+        let error_cue = low.contains("blocked:")
+            || low.contains("could not ")
+            || low.contains("failed to ")
+            || low.contains("build failed")
+            || low.contains("tests failed")
+            || low.contains("error[e")
+            || low.contains("permission denied")
+            || low.contains("bloccato");
+        if error_cue && !low.contains("0 failed") && !low.contains("0 blockers") {
+            return Some(AttentionKind::Error);
+        }
+        // Check last non-empty line or trailing sentences for a direct question to the user
+        let last_line = trimmed.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+        if last_line.trim_end_matches(['"', '\'', ')', '*', '`']).ends_with('?')
+            || low.contains("want me to ")
+            || low.contains("would you like ")
+            || low.contains("should i ")
+            || low.contains("which option")
+            || low.contains("vuoi che ")
+            || low.contains("preferisci ")
+        {
+            return Some(AttentionKind::Question);
+        }
+    }
+    if has_deliverables {
+        return Some(AttentionKind::Deliverable);
+    }
+    None
+}
+
+/// Default Antigravity compact transcript location for a conversation ID.
+pub fn default_transcript_path_for_conversation(conversation_id: &str) -> Option<String> {
+    if conversation_id.is_empty()
+        || conversation_id == "test"
+        || !conversation_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    let home = std::env::var("HOME").ok()?;
+    let path = format!(
+        "{}/.gemini/antigravity/brain/{}/.system_generated/logs/transcript.jsonl",
+        home, conversation_id
+    );
+    if std::path::Path::new(&path).exists() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Reads at most the final 64 KB of `transcript_path` (<1ms even on multi-MB transcripts)
+/// to populate preview snippets & attention badges for older cached `state.json` entries.
+pub fn read_last_assistant_tail_fast(transcript_path: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(transcript_path).ok()?;
+    let len = f.metadata().ok()?.len();
+    const TAIL_BYTES: u64 = 64 * 1024;
+    if len > TAIL_BYTES {
+        f.seek(SeekFrom::End(-(TAIL_BYTES as i64))).ok()?;
+    }
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        let t = line.trim();
+        if t.is_empty() || !t.starts_with('{') {
+            continue;
+        }
+        let Ok(step) = serde_json::from_str::<TranscriptStep>(t) else {
+            continue;
+        };
+        if step.step_type == "PLANNER_RESPONSE" && !step.content.trim().is_empty() {
+            return Some(truncate_chars(step.content.trim(), 900));
+        }
+    }
+    None
 }
 
 pub fn extract_recent_dialogue(transcript_path: &str) -> Option<DialogueSnapshot> {
     let content = fs::read_to_string(transcript_path).ok()?;
     let mut turns: Vec<(&'static str, String)> = Vec::new();
     let mut user_msgs: Vec<String> = Vec::new();
+    let mut latest_assistant_message = String::new();
     let mut user_turn_count = 0usize;
 
     for line in content.lines() {
@@ -279,7 +466,9 @@ pub fn extract_recent_dialogue(transcript_path: &str) -> Option<DialogueSnapshot
                 turns.push(("USER", truncate_chars(&cleaned, 450)));
             }
         } else if step.step_type == "PLANNER_RESPONSE" && !step.content.trim().is_empty() {
-            turns.push(("ASSISTANT", truncate_chars(step.content.trim(), 1200)));
+            let trimmed = truncate_chars(step.content.trim(), 1200);
+            latest_assistant_message = trimmed.clone();
+            turns.push(("ASSISTANT", trimmed));
         }
     }
 
@@ -303,6 +492,7 @@ pub fn extract_recent_dialogue(transcript_path: &str) -> Option<DialogueSnapshot
     Some(DialogueSnapshot {
         dialogue,
         latest_user_message,
+        latest_assistant_message,
         recent_user_messages,
         user_turn_count,
     })
@@ -861,6 +1051,45 @@ pub fn live_title_for_conversation_fast(conversation_id: &str) -> Option<String>
     title
 }
 
+/// Fast read-only set of top-level conversations currently marked `RUNNING` in SQLite.
+/// Called ONLY when opening/refreshing Ghost Dock (never on an idle timer).
+pub fn running_conversation_ids_fast() -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let Some(db_path) = conversation_summaries_db_path() else {
+        return out;
+    };
+    let db = match open_sqlite_with_timeout(&db_path, false, 40) {
+        Ok(d) => d,
+        Err(rc) if rc == SQLITE_READONLY || rc == SQLITE_CANTOPEN => {
+            match open_sqlite_with_timeout(&db_path, true, 40) {
+                Ok(d) => d,
+                Err(_) => return out,
+            }
+        }
+        Err(_) => return out,
+    };
+    let sql = CString::new(
+        "SELECT conversation_id FROM conversation_summaries \
+         WHERE nesting_depth = 0 AND parent_conversation_id = '' \
+           AND status = 'CASCADE_RUN_STATUS_RUNNING' LIMIT 64",
+    )
+    .unwrap();
+    let mut stmt: *mut c_void = ptr::null_mut();
+    if unsafe { sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) } == SQLITE_OK
+        && !stmt.is_null()
+    {
+        while unsafe { sqlite3_step(stmt) } == SQLITE_ROW {
+            let cid = col_str(stmt, 0);
+            if !cid.is_empty() {
+                out.insert(cid);
+            }
+        }
+        unsafe { sqlite3_finalize(stmt) };
+    }
+    unsafe { sqlite3_close(db) };
+    out
+}
+
 fn sqlite_title_belongs_to_other_conversation_once(
     db_path: &str,
     window_title: &str,
@@ -1333,6 +1562,12 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
                 }
             };
 
+            let snippet = clean_assistant_snippet(&snap.latest_assistant_message, 190);
+            let attention = detect_attention_kind(
+                &snap.latest_assistant_message,
+                ws.pulse.as_deref(),
+                !ws.deliverables.is_empty(),
+            );
             if let Some(entry) = SuggestionEntry::from_parts(
                 suggestions.clone(),
                 ws.deliverables.clone(),
@@ -1340,7 +1575,9 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
                 conversation_id.to_string(),
                 window_title.clone(),
                 now_secs(),
-            ) {
+            )
+            .map(|e| e.with_context(snippet, attention, Some(transcript_path.to_string())))
+            {
                 if let Err(e) = save_suggestion(entry) {
                     append_log(&format!("save_suggestion error: {}", e));
                 } else {
@@ -1571,5 +1808,40 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{}-wal", path_str));
         let _ = fs::remove_file(format!("{}-shm", path_str));
+    }
+
+    #[test]
+    fn cleans_markdown_from_assistant_snippet() {
+        let raw = "### Done\n- Updated [dock.rs](file:///tmp/dock.rs) with `NSVisualEffectView`.\n```rust\nlet x = 1;\n```\nWant me to deploy now?";
+        let snip = clean_assistant_snippet(raw, 160).expect("snippet");
+        assert!(snip.contains("Done"));
+        assert!(snip.contains("dock.rs"));
+        assert!(!snip.contains("file://"));
+        assert!(!snip.contains("let x = 1"));
+        assert!(snip.contains("Want me to deploy now?"));
+    }
+
+    #[test]
+    fn detects_attention_kinds_accurately() {
+        assert_eq!(
+            detect_attention_kind("All good", Some("unresolved failure: exit code 1"), true),
+            Some(AttentionKind::Error)
+        );
+        assert_eq!(
+            detect_attention_kind("57 passed; 0 failed. Ready to tag?", None, false),
+            Some(AttentionKind::Question)
+        );
+        assert_eq!(
+            detect_attention_kind("Build failed on arm64 target.", None, false),
+            Some(AttentionKind::Error)
+        );
+        assert_eq!(
+            detect_attention_kind("Exported report successfully.", None, true),
+            Some(AttentionKind::Deliverable)
+        );
+        assert_eq!(
+            detect_attention_kind("Exported report successfully.", None, false),
+            None
+        );
     }
 }
