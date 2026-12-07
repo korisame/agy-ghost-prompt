@@ -2466,23 +2466,42 @@ extern "C" fn event_tap_callback(
     }
 
     if let Some(p) = to_insert {
-        if let Some(composer) = ax::inspect_composer(p.pid) {
-            let ok = if p.and_send {
-                ax::insert_and_submit(&composer, &p.insert_text)
-            } else {
-                ax::insert_into_composer(&composer, &p.insert_text)
-            };
+        if p.and_send {
+            // Run Option+Tab accept-and-send off the CGEventTap thread so waiting for physical
+            // Option release never stalls the tap.
+            std::thread::spawn(move || {
+                if let Some(composer) = ax::inspect_composer(p.pid) {
+                    let ok = ax::insert_and_submit(&composer, &p.insert_text);
+                    daemon_log(&format!(
+                        "Accepted (inserted={}, sent={}): {:?}",
+                        ok, ok, p.insert_text
+                    ));
+                    if ok && p.first_accept {
+                        stats::record_accepted(&p.full_text, true);
+                        if !p.conv_id.is_empty() && p.conv_id != "test" {
+                            learning::record_accepted_offer(
+                                &p.conv_id,
+                                &p.full_text,
+                                p.project_key.as_deref(),
+                            );
+                        }
+                    }
+                } else {
+                    daemon_log("Accepted but composer not found");
+                }
+            });
+        } else if let Some(composer) = ax::inspect_composer(p.pid) {
+            let ok = ax::insert_into_composer(&composer, &p.insert_text);
             daemon_log(&format!(
-                "Accepted (inserted={}, sent={}): {:?}",
-                ok, p.and_send, p.insert_text
+                "Accepted (inserted={}, sent=false): {:?}",
+                ok, p.insert_text
             ));
             if ok && p.first_accept {
                 let recorded = p.full_text;
-                let and_send = p.and_send;
                 let conv_id = p.conv_id;
                 let project_key = p.project_key;
                 std::thread::spawn(move || {
-                    stats::record_accepted(&recorded, and_send);
+                    stats::record_accepted(&recorded, false);
                     if !conv_id.is_empty() && conv_id != "test" {
                         learning::record_accepted_offer(
                             &conv_id,

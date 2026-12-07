@@ -1,8 +1,8 @@
-use crate::state::{normalize_title, titles_match};
+use crate::state::{normalize_title, titles_match, titles_match_window};
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const ANTIGRAVITY_BUNDLE_ID: &str = "com.google.antigravity";
 
@@ -26,6 +26,12 @@ const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
 const K_AX_VALUE_CGRECT_TYPE: u32 = 3;
 const K_AX_VALUE_CFRANGE_TYPE: u32 = 4;
 const K_CG_HID_EVENT_TAP: u32 = 0;
+const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
+const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+const K_CG_MOD_MASK_ANY: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20); // Shift|Ctrl|Opt|Cmd
 const K_AX_ERROR_SUCCESS: AXError = 0;
 const K_AX_ERROR_NOTIFICATION_ALREADY_REGISTERED: AXError = -25209;
 
@@ -142,6 +148,17 @@ const K_CF_NUMBER_SINT32_TYPE: CFIndex = 3;
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
+    fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
+    fn CGEventSourceFlagsState(state_id: i32) -> u64;
+    fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
+    fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+    fn CGEventCreateMouseEvent(
+        source: CGEventSourceRef,
+        mouse_type: u32,
+        mouse_cursor_position: CGPoint,
+        mouse_button: u32,
+    ) -> CGEventRef;
+    fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
     fn CGEventCreateKeyboardEvent(
         source: CGEventSourceRef,
         virtual_key: u16,
@@ -408,23 +425,75 @@ pub fn activate_antigravity(pid: i32) -> bool {
     app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps)
 }
 
-fn find_sidebar_nav(el: AXUIElementRef, depth: usize, visited: &mut usize) -> Option<OwnedAX> {
-    if depth > 24 || *visited > 600 {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchMethod {
+    RaisedWindow,
+    Sidebar,
+    SidebarExpanded,
+}
+
+#[derive(Debug, Clone)]
+pub struct SwitchResult {
+    pub switched: bool,
+    pub method: Option<SwitchMethod>,
+    pub detail: String,
+    pub expanded_sidebar_pid: Option<i32>,
+    pub link_rect: Option<Rect>,
+}
+
+fn is_antigravity_web_area_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return false;
+    }
+    t.eq_ignore_ascii_case("antigravity")
+        || t.to_ascii_lowercase().ends_with(" - antigravity")
+}
+
+fn is_ignored_sidebar_button(label: &str) -> bool {
+    let l = label.trim().to_ascii_lowercase();
+    l.is_empty()
+        || l == "archive conversation"
+        || l.starts_with("archive ")
+        || l.starts_with("delete ")
+        || l.starts_with("unpin ")
+        || l.starts_with("pin ")
+        || l == "new conversation"
+        || l == "toggle sidebar"
+}
+
+fn is_non_sidebar_landmark(desc: &str) -> bool {
+    let d = desc.trim().to_ascii_lowercase();
+    matches!(d.as_str(), "breadcrumb" | "conversation turns")
+}
+
+/// Locates Antigravity's main shell `AXWebArea` inside `win`, skipping embedded third-party
+/// browser preview `AXWebArea`s (whose DOM trees otherwise shadow Antigravity's sidebar and inputs).
+fn find_antigravity_web_area(
+    el: AXUIElementRef,
+    depth: usize,
+    visited: &mut usize,
+) -> Option<OwnedAX> {
+    if depth > 20 || *visited > 600 {
         return None;
     }
     *visited += 1;
-    if let Some(sub) = get_str_attr(el, "AXSubrole") {
-        if sub == "AXLandmarkNavigation" {
+    let role = get_str_attr(el, "AXRole").unwrap_or_default();
+    if role == "AXWebArea" {
+        let title = get_str_attr(el, "AXTitle").unwrap_or_default();
+        if is_antigravity_web_area_title(&title) {
             return Some(OwnedAX::retain(el));
         }
+        // Never descend into foreign browser preview webviews
+        return None;
     }
     if let Some(ch) = get_attr(el, "AXChildren") {
-        let n = unsafe { CFArrayGetCount(ch) }.min(30);
-        for i in 0..n {
+        let n = unsafe { CFArrayGetCount(ch) }.min(50);
+        for i in (0..n).rev() {
             let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
             if !c.is_null() {
                 unsafe { CFRetain(c) };
-                let found = find_sidebar_nav(c, depth + 1, visited);
+                let found = find_antigravity_web_area(c, depth + 1, visited);
                 unsafe { CFRelease(c) };
                 if found.is_some() {
                     unsafe { CFRelease(ch) };
@@ -437,13 +506,146 @@ fn find_sidebar_nav(el: AXUIElementRef, depth: usize, visited: &mut usize) -> Op
     None
 }
 
+/// Returns the best available title for an Antigravity window, preferring the main shell
+/// `AXWebArea`'s untruncated title over the truncated macOS titlebar `AXTitle`.
+fn window_best_title(win: AXUIElementRef, main_web: Option<&OwnedAX>) -> Option<String> {
+    if let Some(mw) = main_web {
+        if let Some(t) = get_str_attr(mw.as_ptr(), "AXTitle") {
+            if is_antigravity_web_area_title(&t) {
+                return Some(t);
+            }
+        }
+    }
+    get_str_attr(win, "AXTitle")
+}
+
+fn collect_app_windows(app: AXUIElementRef) -> Vec<OwnedAX> {
+    let mut out = Vec::new();
+    if let Some(focused) = get_attr(app, "AXFocusedWindow") {
+        out.push(OwnedAX(focused));
+    }
+    if let Some(wins) = get_attr(app, "AXWindows") {
+        let n = unsafe { CFArrayGetCount(wins) };
+        for i in 0..n {
+            let w = unsafe { CFArrayGetValueAtIndex(wins, i) };
+            if w.is_null() {
+                continue;
+            }
+            if !out.iter().any(|e| e.as_ptr() == w) {
+                out.push(OwnedAX::retain(w));
+            }
+        }
+        unsafe { CFRelease(wins) };
+    }
+    out
+}
+
+fn collect_sidebar_navs(
+    el: AXUIElementRef,
+    is_root: bool,
+    depth: usize,
+    visited: &mut usize,
+    preferred: &mut Vec<OwnedAX>,
+    fallback: &mut Vec<OwnedAX>,
+) {
+    if depth > 36 || *visited > 6000 {
+        return;
+    }
+    *visited += 1;
+    let role = get_str_attr(el, "AXRole").unwrap_or_default();
+    if !is_root && role == "AXWebArea" {
+        let title = get_str_attr(el, "AXTitle").unwrap_or_default();
+        if !title.is_empty() && !is_antigravity_web_area_title(&title) {
+            return;
+        }
+    }
+    if let Some(sub) = get_str_attr(el, "AXSubrole") {
+        if sub == "AXLandmarkNavigation" {
+            let desc = get_str_attr(el, "AXDescription").unwrap_or_default();
+            if desc.trim().eq_ignore_ascii_case("sidebar") {
+                preferred.push(OwnedAX::retain(el));
+            } else if !is_non_sidebar_landmark(&desc) {
+                fallback.push(OwnedAX::retain(el));
+            }
+            return;
+        }
+    }
+    if let Some(ch) = get_attr(el, "AXChildren") {
+        let n = unsafe { CFArrayGetCount(ch) }.min(120);
+        for i in 0..n {
+            let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
+            if !c.is_null() {
+                unsafe { CFRetain(c) };
+                collect_sidebar_navs(c, false, depth + 1, visited, preferred, fallback);
+                unsafe { CFRelease(c) };
+                if !preferred.is_empty() {
+                    unsafe { CFRelease(ch) };
+                    return;
+                }
+            }
+        }
+        unsafe { CFRelease(ch) };
+    }
+}
+
+fn find_toggle_sidebar_button(
+    el: AXUIElementRef,
+    is_root: bool,
+    depth: usize,
+    visited: &mut usize,
+) -> Option<OwnedAX> {
+    if depth > 28 || *visited > 2000 {
+        return None;
+    }
+    *visited += 1;
+    let role = get_str_attr(el, "AXRole").unwrap_or_default();
+    if !is_root && role == "AXWebArea" {
+        let title = get_str_attr(el, "AXTitle").unwrap_or_default();
+        if !title.is_empty() && !is_antigravity_web_area_title(&title) {
+            return None;
+        }
+    }
+    if role == "AXButton" {
+        let desc = get_str_attr(el, "AXDescription").unwrap_or_default();
+        let d_low = desc.trim().to_ascii_lowercase();
+        if d_low == "toggle sidebar" || d_low == "show sidebar" || d_low == "open sidebar" {
+            return Some(OwnedAX::retain(el));
+        }
+    }
+    if let Some(ch) = get_attr(el, "AXChildren") {
+        let n = unsafe { CFArrayGetCount(ch) }.min(80);
+        for i in 0..n {
+            let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
+            if !c.is_null() {
+                unsafe { CFRetain(c) };
+                let found = find_toggle_sidebar_button(c, false, depth + 1, visited);
+                unsafe { CFRelease(c) };
+                if found.is_some() {
+                    unsafe { CFRelease(ch) };
+                    return found;
+                }
+            }
+        }
+        unsafe { CFRelease(ch) };
+    }
+    None
+}
+
+fn sidebar_title_matches(candidate_raw: &str, target_norm: &str) -> bool {
+    let cand_norm = normalize_title(candidate_raw);
+    if cand_norm.is_empty() || target_norm.is_empty() {
+        return false;
+    }
+    titles_match(&cand_norm, target_norm) || titles_match_window(target_norm, candidate_raw)
+}
+
 fn find_sidebar_chat_link(
     el: AXUIElementRef,
     target_norm: &str,
     depth: usize,
     visited: &mut usize,
 ) -> Option<OwnedAX> {
-    if depth > 14 || *visited > 1500 {
+    if depth > 20 || *visited > 4000 {
         return None;
     }
     *visited += 1;
@@ -451,14 +653,16 @@ fn find_sidebar_chat_link(
     if role == "AXLink" || role == "AXButton" {
         let desc = get_str_attr(el, "AXDescription").unwrap_or_default();
         let title = get_str_attr(el, "AXTitle").unwrap_or_default();
-        let cand = if !desc.is_empty() { desc } else { title };
-        let cand_norm = normalize_title(&cand);
-        if !cand_norm.is_empty() && titles_match(&cand_norm, target_norm) {
+        let mut cand = if !desc.trim().is_empty() { desc } else { title };
+        if cand.trim().is_empty() && role == "AXLink" {
+            collect_static_text(el, 0, &mut cand);
+        }
+        if !is_ignored_sidebar_button(&cand) && sidebar_title_matches(&cand, target_norm) {
             return Some(OwnedAX::retain(el));
         }
     }
     if let Some(ch) = get_attr(el, "AXChildren") {
-        let n = unsafe { CFArrayGetCount(ch) }.min(120);
+        let n = unsafe { CFArrayGetCount(ch) }.min(300);
         for i in 0..n {
             let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
             if !c.is_null() {
@@ -476,57 +680,266 @@ fn find_sidebar_chat_link(
     None
 }
 
-/// Switches Antigravity to the conversation matching `target_title` by performing `AXPress`
-/// on its sidebar `AXLink` row inside `AXLandmarkNavigation`.
-pub fn switch_to_chat_by_title(pid: i32, target_title: &str) -> bool {
-    let target_norm = normalize_title(target_title);
-    if target_norm.is_empty() {
-        return false;
+fn press_sidebar_link(link: AXUIElementRef) -> (AXError, Option<Rect>) {
+    let k_scroll = cfstr("AXScrollToVisible");
+    unsafe {
+        let _ = AXUIElementPerformAction(link, k_scroll);
+        CFRelease(k_scroll);
     }
-    let _ = enable_manual_accessibility(pid);
+    std::thread::sleep(Duration::from_millis(18));
+    let rect = get_rect(link).filter(|r| r.w > 12.0 && r.h > 8.0);
+    let k_press = cfstr("AXPress");
+    let rc = unsafe {
+        let e = AXUIElementPerformAction(link, k_press);
+        CFRelease(k_press);
+        e
+    };
+    (rc, rect)
+}
+
+fn try_press_in_window_sidebar(
+    root: AXUIElementRef,
+    target_norm: &str,
+) -> (Option<AXError>, Option<Rect>, usize, usize) {
+    let mut visited = 0usize;
+    let mut preferred = Vec::new();
+    let mut fallback = Vec::new();
+    collect_sidebar_navs(root, true, 0, &mut visited, &mut preferred, &mut fallback);
+    let nav_count = preferred.len() + fallback.len();
+    for nav_el in preferred.iter().chain(fallback.iter()) {
+        let mut link_visited = 0usize;
+        if let Some(link) =
+            find_sidebar_chat_link(nav_el.as_ptr(), target_norm, 0, &mut link_visited)
+        {
+            let (rc, rect) = press_sidebar_link(link.as_ptr());
+            return (Some(rc), rect, nav_count, link_visited);
+        }
+    }
+    (None, None, nav_count, visited)
+}
+
+pub fn toggle_sidebar(pid: i32) -> bool {
     let app = unsafe { AXUIElementCreateApplication(pid) };
     if app.is_null() {
         return false;
     }
-    let win = get_attr(app, "AXFocusedWindow").or_else(|| {
-        let wins = get_attr(app, "AXWindows")?;
-        let first = if unsafe { CFArrayGetCount(wins) } > 0 {
-            let w = unsafe { CFArrayGetValueAtIndex(wins, 0) };
-            unsafe { CFRetain(w) };
-            Some(w)
-        } else {
-            None
-        };
-        unsafe { CFRelease(wins) };
-        first
-    });
-    let Some(win) = win else {
-        unsafe { CFRelease(app) };
-        return false;
-    };
-
-    let mut nav_visited = 0usize;
-    let nav = find_sidebar_nav(win, 0, &mut nav_visited);
-    let pressed = if let Some(nav_el) = nav {
-        let mut link_visited = 0usize;
-        if let Some(link) = find_sidebar_chat_link(nav_el.as_ptr(), &target_norm, 0, &mut link_visited)
-        {
+    let wins = collect_app_windows(app);
+    let mut ok = false;
+    for w in &wins {
+        let mut wv = 0usize;
+        let main_web = find_antigravity_web_area(w.as_ptr(), 0, &mut wv);
+        let root = main_web.as_ref().map(|m| m.as_ptr()).unwrap_or(w.as_ptr());
+        let mut bv = 0usize;
+        if let Some(btn) = find_toggle_sidebar_button(root, true, 0, &mut bv) {
             let k_press = cfstr("AXPress");
-            let rc = unsafe { AXUIElementPerformAction(link.as_ptr(), k_press) };
-            unsafe { CFRelease(k_press) };
-            rc == K_AX_ERROR_SUCCESS
-        } else {
-            false
+            let rc = unsafe {
+                let e = AXUIElementPerformAction(btn.as_ptr(), k_press);
+                CFRelease(k_press);
+                e
+            };
+            ok = rc == K_AX_ERROR_SUCCESS;
+            break;
         }
-    } else {
-        false
-    };
-
-    unsafe {
-        CFRelease(win);
-        CFRelease(app);
     }
-    pressed
+    unsafe { CFRelease(app) };
+    ok
+}
+
+/// Switches Antigravity to the conversation matching `target_title`:
+/// 1. Raises any existing Antigravity window already showing that conversation.
+/// 2. Searches Antigravity's main shell `AXWebArea` for `AXLandmarkNavigation` ("Sidebar"),
+///    skipping embedded third-party browser preview webviews.
+/// 3. If the sidebar is collapsed, temporarily expands it via `Toggle Sidebar` and retries.
+pub fn switch_to_chat_by_title_detailed(pid: i32, target_title: &str) -> SwitchResult {
+    let target_norm = normalize_title(target_title);
+    if target_norm.is_empty() {
+        return SwitchResult {
+            switched: false,
+            method: None,
+            detail: "empty target title".to_string(),
+            expanded_sidebar_pid: None,
+            link_rect: None,
+        };
+    }
+    let _ = enable_manual_accessibility(pid);
+    let app = unsafe { AXUIElementCreateApplication(pid) };
+    if app.is_null() {
+        return SwitchResult {
+            switched: false,
+            method: None,
+            detail: "AXUIElementCreateApplication returned null".to_string(),
+            expanded_sidebar_pid: None,
+            link_rect: None,
+        };
+    }
+
+    let wins = collect_app_windows(app);
+    if wins.is_empty() {
+        unsafe { CFRelease(app) };
+        return SwitchResult {
+            switched: false,
+            method: None,
+            detail: "no Antigravity AXWindows".to_string(),
+            expanded_sidebar_pid: None,
+            link_rect: None,
+        };
+    }
+
+    // 1. Check if any Antigravity window already has this conversation open
+    for w in &wins {
+        let mut wv = 0usize;
+        let main_web = find_antigravity_web_area(w.as_ptr(), 0, &mut wv);
+        if let Some(raw_title) = window_best_title(w.as_ptr(), main_web.as_ref()) {
+            if titles_match_window(&target_norm, &raw_title) {
+                let k_main = cfstr("AXMain");
+                let k_raise = cfstr("AXRaise");
+                unsafe {
+                    let _ = AXUIElementSetAttributeValue(w.as_ptr(), k_main, kCFBooleanTrue);
+                    let _ = AXUIElementPerformAction(w.as_ptr(), k_raise);
+                    CFRelease(k_main);
+                    CFRelease(k_raise);
+                    CFRelease(app);
+                }
+                return SwitchResult {
+                    switched: true,
+                    method: Some(SwitchMethod::RaisedWindow),
+                    detail: format!("raised window {:?}", raw_title),
+                    expanded_sidebar_pid: None,
+                    link_rect: None,
+                };
+            }
+        }
+    }
+
+    // 2. Search Antigravity's main AXWebArea Sidebar inside each window
+    let mut total_navs = 0usize;
+    let mut last_err: Option<AXError> = None;
+    let mut saw_main_web = false;
+    for w in &wins {
+        let mut wv = 0usize;
+        let main_web = find_antigravity_web_area(w.as_ptr(), 0, &mut wv);
+        if main_web.is_some() {
+            saw_main_web = true;
+        }
+        let win_rect = get_rect(w.as_ptr());
+        let root = main_web.as_ref().map(|m| m.as_ptr()).unwrap_or(w.as_ptr());
+        let (rc_opt, link_rect, nav_count, visited) =
+            try_press_in_window_sidebar(root, &target_norm);
+        total_navs += nav_count;
+        let safe_rect = link_rect.filter(|r| match win_rect {
+            Some(wr) => {
+                r.x >= wr.x
+                    && r.y >= wr.y
+                    && r.x + r.w <= wr.x + wr.w + 4.0
+                    && r.y + r.h <= wr.y + wr.h + 4.0
+            }
+            None => true,
+        });
+        if let Some(rc) = rc_opt {
+            if rc == K_AX_ERROR_SUCCESS {
+                unsafe { CFRelease(app) };
+                return SwitchResult {
+                    switched: true,
+                    method: Some(SwitchMethod::Sidebar),
+                    detail: format!("AXPress ok (navs={}, visited={})", nav_count, visited),
+                    expanded_sidebar_pid: None,
+                    link_rect: safe_rect,
+                };
+            }
+            if let Some(rect) = safe_rect {
+                click_point_and_restore_cursor(CGPoint {
+                    x: rect.x + rect.w * 0.5,
+                    y: rect.y + rect.h * 0.5,
+                });
+                unsafe { CFRelease(app) };
+                return SwitchResult {
+                    switched: true,
+                    method: Some(SwitchMethod::Sidebar),
+                    detail: format!("click fallback after AXPress err={}", rc),
+                    expanded_sidebar_pid: None,
+                    link_rect: None,
+                };
+            }
+            last_err = Some(rc);
+        }
+    }
+
+    // 3. If no Sidebar landmark was present at all, try expanding a collapsed sidebar once
+    if total_navs == 0 {
+        for w in &wins {
+            let mut wv = 0usize;
+            let main_web = find_antigravity_web_area(w.as_ptr(), 0, &mut wv);
+            let win_rect = get_rect(w.as_ptr());
+            let root = main_web.as_ref().map(|m| m.as_ptr()).unwrap_or(w.as_ptr());
+            let mut bv = 0usize;
+            if let Some(btn) = find_toggle_sidebar_button(root, true, 0, &mut bv) {
+                let k_press = cfstr("AXPress");
+                let toggled = unsafe {
+                    let e = AXUIElementPerformAction(btn.as_ptr(), k_press);
+                    CFRelease(k_press);
+                    e == K_AX_ERROR_SUCCESS
+                };
+                if toggled {
+                    std::thread::sleep(Duration::from_millis(180));
+                    let (rc_opt, link_rect, nav_count, visited) =
+                        try_press_in_window_sidebar(root, &target_norm);
+                    let safe_rect = link_rect.filter(|r| match win_rect {
+                        Some(wr) => {
+                            r.x >= wr.x
+                                && r.y >= wr.y
+                                && r.x + r.w <= wr.x + wr.w + 4.0
+                                && r.y + r.h <= wr.y + wr.h + 4.0
+                        }
+                        None => true,
+                    });
+                    if rc_opt == Some(K_AX_ERROR_SUCCESS) {
+                        unsafe { CFRelease(app) };
+                        return SwitchResult {
+                            switched: true,
+                            method: Some(SwitchMethod::SidebarExpanded),
+                            detail: format!(
+                                "expanded sidebar + AXPress ok (navs={}, visited={})",
+                                nav_count, visited
+                            ),
+                            expanded_sidebar_pid: Some(pid),
+                            link_rect: safe_rect,
+                        };
+                    }
+                    let k_press2 = cfstr("AXPress");
+                    unsafe {
+                        let _ = AXUIElementPerformAction(btn.as_ptr(), k_press2);
+                        CFRelease(k_press2);
+                    }
+                    total_navs += nav_count;
+                    if let Some(rc) = rc_opt {
+                        last_err = Some(rc);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    unsafe { CFRelease(app) };
+    SwitchResult {
+        switched: false,
+        method: None,
+        detail: format!(
+            "not found (wins={}, main_web={}, navs={}, last_ax_err={:?})",
+            wins.len(),
+            saw_main_web,
+            total_navs,
+            last_err
+        ),
+        expanded_sidebar_pid: None,
+        link_rect: None,
+    }
+}
+
+/// Switches Antigravity to the conversation matching `target_title`.
+#[allow(dead_code)]
+pub fn switch_to_chat_by_title(pid: i32, target_title: &str) -> bool {
+    switch_to_chat_by_title_detailed(pid, target_title).switched
 }
 
 pub struct OwnedAXObserver {
@@ -658,13 +1071,17 @@ pub fn get_active_window_title() -> Option<String> {
     }
 
     let title = if let Some(win) = get_attr(app, "AXFocusedWindow") {
-        let t = get_str_attr(win, "AXTitle");
+        let mut wv = 0usize;
+        let main_web = find_antigravity_web_area(win, 0, &mut wv);
+        let t = window_best_title(win, main_web.as_ref());
         unsafe { CFRelease(win) };
         t
     } else if let Some(wins) = get_attr(app, "AXWindows") {
         let t = if unsafe { CFArrayGetCount(wins) } > 0 {
             let w = unsafe { CFArrayGetValueAtIndex(wins, 0) };
-            get_str_attr(w, "AXTitle")
+            let mut wv = 0usize;
+            let main_web = find_antigravity_web_area(w, 0, &mut wv);
+            window_best_title(w, main_web.as_ref())
         } else {
             None
         };
@@ -1027,7 +1444,9 @@ pub fn inspect_composer(pid: i32) -> Option<ComposerInfo> {
         return None;
     };
 
-    let window_title = get_str_attr(win, "AXTitle").unwrap_or_default();
+    let mut wv = 0usize;
+    let main_web = find_antigravity_web_area(win, 0, &mut wv);
+    let window_title = window_best_title(win, main_web.as_ref()).unwrap_or_default();
     let win_rect = get_rect(win);
 
     // Check AXFocusedUIElement: fast path for composer + detect if another input/menu is focused
@@ -1048,8 +1467,14 @@ pub fn inspect_composer(pid: i32) -> Option<ComposerInfo> {
     }
 
     if composer_el.is_none() {
-        let mut visited = 0;
-        composer_el = find_message_input(win, 0, &mut visited);
+        if let Some(ref mw) = main_web {
+            let mut visited = 0;
+            composer_el = find_message_input(mw.as_ptr(), 0, &mut visited);
+        }
+        if composer_el.is_none() {
+            let mut visited = 0;
+            composer_el = find_message_input(win, 0, &mut visited);
+        }
     }
 
     unsafe {
@@ -1094,28 +1519,34 @@ pub fn inspect_composer(pid: i32) -> Option<ComposerInfo> {
     })
 }
 
-/// Focuses the Antigravity composer and injects Unicode text directly via CGEvent
-/// (triggers native DOM/React input events without touching the user's clipboard).
-pub fn insert_into_composer(composer: &ComposerInfo, text: &str) -> bool {
-    if !composer.is_focused {
-        let k_foc = cfstr("AXFocused");
-        unsafe {
-            AXUIElementSetAttributeValue(composer.element.as_ptr(), k_foc, kCFBooleanTrue);
-            CFRelease(k_foc);
+/// Waits briefly for physically held modifier keys (e.g. Option from `⌥↵` or `⌥⇥`)
+/// to be released so Chromium/Electron never treats synthetic keystrokes as modified shortcuts.
+/// Returns immediately (0ms) when no modifiers are held.
+pub fn wait_for_modifiers_release(max_wait: Duration) {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        let flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
+        if (flags & K_CG_MOD_MASK_ANY) == 0 || Instant::now() >= deadline {
+            break;
         }
-        std::thread::sleep(Duration::from_millis(35));
+        std::thread::sleep(Duration::from_millis(12));
     }
+}
 
+fn post_unicode_chunks(text: &str) -> bool {
     let utf16: Vec<u16> = text.encode_utf16().collect();
     if utf16.is_empty() {
         return false;
     }
-
+    let src = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) };
     // CGEventKeyboardSetUnicodeString supports up to 20 UTF-16 code units per event
     for chunk in utf16.chunks(16) {
         unsafe {
-            let down = CGEventCreateKeyboardEvent(ptr::null(), 0, true);
+            let down = CGEventCreateKeyboardEvent(src, 0, true);
             if down.is_null() {
+                if !src.is_null() {
+                    CFRelease(src);
+                }
                 return false;
             }
             CGEventSetFlags(down, 0);
@@ -1123,7 +1554,7 @@ pub fn insert_into_composer(composer: &ComposerInfo, text: &str) -> bool {
             CGEventPost(K_CG_HID_EVENT_TAP, down);
             CFRelease(down);
 
-            let up = CGEventCreateKeyboardEvent(ptr::null(), 0, false);
+            let up = CGEventCreateKeyboardEvent(src, 0, false);
             if !up.is_null() {
                 CGEventSetFlags(up, 0);
                 CGEventPost(K_CG_HID_EVENT_TAP, up);
@@ -1132,35 +1563,174 @@ pub fn insert_into_composer(composer: &ComposerInfo, text: &str) -> bool {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-
+    if !src.is_null() {
+        unsafe { CFRelease(src) };
+    }
     true
 }
 
-/// Inserts text into the Antigravity composer and immediately sends it via a Return keypress.
-pub fn insert_and_submit(composer: &ComposerInfo, text: &str) -> bool {
-    if !insert_into_composer(composer, text) {
-        return false;
-    }
-    // Brief settle so Lexical/React commits the inserted Unicode chunks before Return
-    std::thread::sleep(Duration::from_millis(35));
-    const KEYCODE_RETURN: u16 = 36;
+fn click_point_and_restore_cursor(target: CGPoint) {
     unsafe {
-        let down = CGEventCreateKeyboardEvent(ptr::null(), KEYCODE_RETURN, true);
-        if down.is_null() {
-            return false;
+        let cur_ev = CGEventCreate(ptr::null());
+        let saved = if !cur_ev.is_null() {
+            let pt = CGEventGetLocation(cur_ev);
+            CFRelease(cur_ev);
+            Some(pt)
+        } else {
+            None
+        };
+        let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
+        let down = CGEventCreateMouseEvent(
+            src,
+            K_CG_EVENT_LEFT_MOUSE_DOWN,
+            target,
+            K_CG_MOUSE_BUTTON_LEFT,
+        );
+        if !down.is_null() {
+            CGEventSetFlags(down, 0);
+            CGEventPost(K_CG_HID_EVENT_TAP, down);
+            CFRelease(down);
         }
-        CGEventSetFlags(down, 0);
-        CGEventPost(K_CG_HID_EVENT_TAP, down);
-        CFRelease(down);
-
-        let up = CGEventCreateKeyboardEvent(ptr::null(), KEYCODE_RETURN, false);
+        std::thread::sleep(Duration::from_millis(12));
+        let up = CGEventCreateMouseEvent(
+            src,
+            K_CG_EVENT_LEFT_MOUSE_UP,
+            target,
+            K_CG_MOUSE_BUTTON_LEFT,
+        );
         if !up.is_null() {
             CGEventSetFlags(up, 0);
             CGEventPost(K_CG_HID_EVENT_TAP, up);
             CFRelease(up);
         }
+        if !src.is_null() {
+            CFRelease(src);
+        }
+        if let Some(pt) = saved {
+            std::thread::sleep(Duration::from_millis(12));
+            let _ = CGWarpMouseCursorPosition(pt);
+        }
     }
-    true
+}
+
+pub fn click_rect_center_and_restore(rect: Rect) {
+    click_point_and_restore_cursor(CGPoint {
+        x: rect.x + (rect.w * 0.4).clamp(16.0, 140.0),
+        y: rect.y + rect.h * 0.5,
+    });
+}
+
+fn click_composer_and_restore_cursor(rect: Rect) {
+    click_point_and_restore_cursor(CGPoint {
+        x: rect.x + (rect.w * 0.2).clamp(16.0, 96.0),
+        y: rect.y + rect.h * 0.5,
+    });
+}
+
+fn ensure_composer_focused(composer: &ComposerInfo) {
+    if composer.is_focused
+        && get_bool_attr(composer.element.as_ptr(), "AXFocused").unwrap_or(true)
+    {
+        return;
+    }
+    let k_foc = cfstr("AXFocused");
+    unsafe {
+        let _ = AXUIElementSetAttributeValue(composer.element.as_ptr(), k_foc, kCFBooleanTrue);
+        CFRelease(k_foc);
+    }
+    std::thread::sleep(Duration::from_millis(40));
+    if get_bool_attr(composer.element.as_ptr(), "AXFocused").unwrap_or(false) {
+        return;
+    }
+    let k_press = cfstr("AXPress");
+    unsafe {
+        let _ = AXUIElementPerformAction(composer.element.as_ptr(), k_press);
+        CFRelease(k_press);
+    }
+    std::thread::sleep(Duration::from_millis(45));
+}
+
+fn post_return_key() -> bool {
+    const KEYCODE_RETURN: u16 = 36;
+    let src = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) };
+    let ok = unsafe {
+        let down = CGEventCreateKeyboardEvent(src, KEYCODE_RETURN, true);
+        if down.is_null() {
+            false
+        } else {
+            CGEventSetFlags(down, 0);
+            CGEventPost(K_CG_HID_EVENT_TAP, down);
+            CFRelease(down);
+
+            let up = CGEventCreateKeyboardEvent(src, KEYCODE_RETURN, false);
+            if !up.is_null() {
+                CGEventSetFlags(up, 0);
+                CGEventPost(K_CG_HID_EVENT_TAP, up);
+                CFRelease(up);
+            }
+            true
+        }
+    };
+    if !src.is_null() {
+        unsafe { CFRelease(src) };
+    }
+    ok
+}
+
+/// Focuses the Antigravity composer and injects Unicode text directly via CGEvent
+/// (triggers native DOM/React input events without touching the user's clipboard).
+pub fn insert_into_composer(composer: &ComposerInfo, text: &str) -> bool {
+    ensure_composer_focused(composer);
+    post_unicode_chunks(text)
+}
+
+/// Background-thread insertion helper for Ghost Dock: waits for held hotkey modifiers (e.g. `⌥`)
+/// to release, focuses the newly mounted Lexical composer, verifies text actually landed via AX,
+/// and retries once after clicking inside the composer (restoring the cursor) if Chromium kept
+/// DOM focus on the sidebar link.
+pub fn insert_into_composer_verified(composer: &ComposerInfo, text: &str) -> bool {
+    wait_for_modifiers_release(Duration::from_millis(450));
+    let before = live_composer_text(composer.element.as_ptr());
+    ensure_composer_focused(composer);
+    if !post_unicode_chunks(text) {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(55));
+    let after = live_composer_text(composer.element.as_ptr());
+    if !is_text_blank(&after) && after != before {
+        return true;
+    }
+    // Chromium/Lexical sometimes accepts AXFocused without moving contenteditable selection
+    // immediately after a sidebar AXPress; click composer cleanly and restore pointer position.
+    click_composer_and_restore_cursor(composer.rect);
+    std::thread::sleep(Duration::from_millis(60));
+    if !post_unicode_chunks(text) {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(65));
+    let retry_after = live_composer_text(composer.element.as_ptr());
+    !is_text_blank(&retry_after) && retry_after != before
+}
+
+/// Inserts text into the Antigravity composer and immediately sends it via a Return keypress.
+pub fn insert_and_submit(composer: &ComposerInfo, text: &str) -> bool {
+    wait_for_modifiers_release(Duration::from_millis(450));
+    if !insert_into_composer(composer, text) {
+        return false;
+    }
+    // Brief settle so Lexical/React commits the inserted Unicode chunks before Return
+    std::thread::sleep(Duration::from_millis(45));
+    post_return_key()
+}
+
+/// Verified background-thread insert + submit for Ghost Dock (`⌥↵`).
+pub fn insert_and_submit_verified(composer: &ComposerInfo, text: &str) -> bool {
+    if !insert_into_composer_verified(composer, text) {
+        return false;
+    }
+    wait_for_modifiers_release(Duration::from_millis(250));
+    std::thread::sleep(Duration::from_millis(45));
+    post_return_key()
 }
 
 #[cfg(test)]
@@ -1173,5 +1743,38 @@ mod tests {
         assert!(is_text_blank("  \n\t\u{00A0}\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}"));
         assert!(!is_text_blank("a"));
         assert!(!is_text_blank("\u{200B}x"));
+    }
+
+    #[test]
+    fn identifies_antigravity_shell_web_area_and_skips_embedded_sites() {
+        assert!(is_antigravity_web_area_title("Antigravity"));
+        assert!(is_antigravity_web_area_title(
+            "billing-api: Stripe webhook retry - Outside of Project - Antigravity"
+        ));
+        assert!(!is_antigravity_web_area_title(""));
+        assert!(!is_antigravity_web_area_title("Example Docs | Getting Started"));
+        assert!(!is_antigravity_web_area_title("Antigravity Guide - Chrome"));
+    }
+
+    #[test]
+    fn ignores_sidebar_action_buttons_and_non_sidebar_landmarks() {
+        assert!(is_ignored_sidebar_button("Archive conversation"));
+        assert!(is_ignored_sidebar_button("New Conversation"));
+        assert!(is_ignored_sidebar_button("Toggle Sidebar"));
+        assert!(!is_ignored_sidebar_button("billing-api: Stripe webhook retry"));
+        assert!(is_non_sidebar_landmark("Breadcrumb"));
+        assert!(is_non_sidebar_landmark("Conversation turns"));
+        assert!(!is_non_sidebar_landmark("Sidebar"));
+    }
+
+    #[test]
+    fn matches_exact_and_truncated_sidebar_titles() {
+        let target = normalize_title("docs-portal: Quickstart rewrite and sidebar refactor");
+        assert!(sidebar_title_matches(
+            "docs-portal: Quickstart rewrite and sidebar refactor",
+            &target
+        ));
+        assert!(sidebar_title_matches("docs-portal: Quickstart...", &target));
+        assert!(!sidebar_title_matches("Explore", &target));
     }
 }

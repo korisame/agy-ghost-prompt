@@ -2,6 +2,13 @@
 
 All notable changes to `agy-ghost-prompt` are documented here.
 
+## [v0.5.3] - 2026-12-07
+
+### Bug Fixes
+- **Ghost Dock `Return` / `Option+Return` / `Tab` switching fixed when browser panes are open**: Antigravity embeds preview browser panes as sibling `AXWebArea` nodes whose own `<nav>` elements (`AXLandmarkNavigation`) appeared before Antigravity's `Sidebar`, causing `switch_to_chat_by_title` to search the embedded webpage instead of the conversation list (and abort at the old 600-node visit cap). `ax.rs` now targets Antigravity's main shell `AXWebArea` directly (~23 AX nodes), prefers `AXDescription == "Sidebar"` (skipping `Breadcrumb` and `Conversation turns`), checks all Antigravity windows to raise an already-open conversation, expands a collapsed sidebar temporarily via `Toggle Sidebar` (restoring it afterward), scrolls offscreen items into view, and falls back to a cursor-restoring click if `AXPress` does not navigate.
+- **Untruncated title matching**: `get_active_window_title` and `inspect_composer` now read the full title from Antigravity's main `AXWebArea` instead of the truncated macOS titlebar (`...`), and restrict composer lookup to Antigravity's own shell view.
+- **Modifier-safe verified insertion (`Option+Return` / `Option+Tab`)**: posts synthetic Unicode and `Return` events via a private `CGEventSource`, waits off the `CGEventTap` thread for physically held modifier keys (such as `Option`) to release so Chromium never treats `Option+Return` as a modified newline, verifies text actually landed inside Lexical (with a one-shot cursor-restoring focus click retry right after chat switches), extends switch verification to `2.2s`, protects existing drafts without clobbering, and logs structured outcomes in `daemon.log`.
+
 ## [v0.5.2] - 2026-12-06
 
 ### Highlights

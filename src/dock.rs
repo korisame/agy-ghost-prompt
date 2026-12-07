@@ -2,8 +2,8 @@ use crate::ax;
 use crate::hook;
 use crate::learning;
 use crate::state::{
-    active_entries_sorted, is_generic_window_title, normalize_title, now_secs, titles_match_window,
-    ActionChip, GhostState,
+    active_entries_sorted, append_rotated_log, is_generic_window_title, log_path, normalize_title,
+    now_secs, titles_match_window, ActionChip, GhostState,
 };
 use crate::stats;
 use objc2::rc::Retained;
@@ -610,53 +610,116 @@ fn window_matches_item(raw_window_title: &str, item: &DockItem) -> bool {
     false
 }
 
+fn dock_log(msg: &str) {
+    append_rotated_log(&log_path(), msg);
+}
+
 /// Switches Antigravity to `item`'s conversation and, ONLY after verifying the active window
 /// matches that exact conversation (preventing cross-session paste leaks), inserts/sends the suggestion.
 pub fn execute_dock_action(item: DockItem, mode: DockExecuteMode) {
     std::thread::spawn(move || {
         let Some(pid) = ax::any_antigravity_pid() else {
+            dock_log(&format!(
+                "Dock exec [{:?}] aborted: Antigravity not running (target={:?})",
+                mode, item.display_title
+            ));
             return;
         };
         let _ = ax::activate_antigravity(pid);
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(85));
 
-        let already_on_chat = ax::get_active_window_title()
-            .map(|t| window_matches_item(&t, &item))
+        let active_title = ax::get_active_window_title();
+        let already_on_chat = active_title
+            .as_deref()
+            .map(|t| window_matches_item(t, &item))
             .unwrap_or(false);
 
+        let mut auto_expanded_pid: Option<i32> = None;
+        let mut fallback_link_rect: Option<ax::Rect> = None;
+        let switch_started_at = Instant::now();
         if !already_on_chat {
-            let switched = ax::switch_to_chat_by_title(pid, &item.display_title)
-                || item
-                    .saved_title
-                    .as_deref()
-                    .map(|s| ax::switch_to_chat_by_title(pid, s))
-                    .unwrap_or(false);
-            if !switched {
+            let mut res = ax::switch_to_chat_by_title_detailed(pid, &item.display_title);
+            if !res.switched {
+                if let Some(saved) = item.saved_title.as_deref() {
+                    if normalize_title(saved) != normalize_title(&item.display_title) {
+                        res = ax::switch_to_chat_by_title_detailed(pid, saved);
+                    }
+                }
+            }
+            if !res.switched {
+                dock_log(&format!(
+                    "Dock exec [{:?}] switch failed for {:?} (active={:?}): {}",
+                    mode, item.display_title, active_title, res.detail
+                ));
                 return;
             }
+            auto_expanded_pid = res.expanded_sidebar_pid;
+            fallback_link_rect = res.link_rect;
+            dock_log(&format!(
+                "Dock switch [{:?}] -> {:?}: {}",
+                res.method, item.display_title, res.detail
+            ));
         }
 
         if mode == DockExecuteMode::FocusOnly {
+            // Confirm navigation landed; if AXPress was ignored by a pointerdown handler, click once.
+            if let Some(rect) = fallback_link_rect {
+                std::thread::sleep(Duration::from_millis(320));
+                let landed = ax::get_active_window_title()
+                    .map(|t| window_matches_item(&t, &item))
+                    .unwrap_or(false);
+                if !landed {
+                    ax::click_rect_center_and_restore(rect);
+                    dock_log(&format!(
+                        "Dock focus click fallback triggered for {:?}",
+                        item.display_title
+                    ));
+                }
+            }
+            if let Some(spid) = auto_expanded_pid {
+                std::thread::sleep(Duration::from_millis(120));
+                let _ = ax::toggle_sidebar(spid);
+            }
+            dock_log(&format!("Dock focused {:?}", item.display_title));
             return;
         }
         let Some(text) = item.current_suggestion().map(String::from) else {
+            dock_log(&format!(
+                "Dock exec [{:?}] skipped: no suggestion for {:?}",
+                mode, item.display_title
+            ));
             return;
         };
 
-        // Wait up to 750ms for Antigravity's header title & empty composer to verify match
-        let deadline = Instant::now() + Duration::from_millis(750);
+        // Wait up to 2.2s for Antigravity's target chat & empty idle composer to mount and verify match
+        let deadline = Instant::now() + Duration::from_millis(2200);
+        let mut last_state = String::from("composer=none");
+        let mut matched_non_empty_since: Option<Instant> = None;
         loop {
             if let Some(composer) = ax::inspect_composer(pid) {
-                if window_matches_item(&composer.window_title, &item)
-                    && composer.is_empty
-                    && !composer.is_agent_running
-                {
+                let title_ok = window_matches_item(&composer.window_title, &item);
+                last_state = format!(
+                    "title={:?} match={} empty={} running={} focused={}",
+                    composer.window_title,
+                    title_ok,
+                    composer.is_empty,
+                    composer.is_agent_running,
+                    composer.is_focused
+                );
+                if title_ok && composer.is_empty && !composer.is_agent_running {
                     let send = mode == DockExecuteMode::InsertAndSend;
                     let ok = if send {
-                        ax::insert_and_submit(&composer, &text)
+                        ax::insert_and_submit_verified(&composer, &text)
                     } else {
-                        ax::insert_into_composer(&composer, &text)
+                        ax::insert_into_composer_verified(&composer, &text)
                     };
+                    if let Some(spid) = auto_expanded_pid {
+                        let _ = ax::toggle_sidebar(spid);
+                    }
+                    dock_log(&format!(
+                        "Dock exec [{:?}] -> {:?} (inserted={}, sent={}): {:?}",
+                        mode, item.display_title, ok, ok && send, text
+                    ));
                     if ok {
                         stats::record_accepted(&text, send);
                         learning::record_accepted_offer(
@@ -667,11 +730,49 @@ pub fn execute_dock_action(item: DockItem, mode: DockExecuteMode) {
                     }
                     return;
                 }
+                if title_ok && !composer.is_empty && !composer.is_agent_running {
+                    let since = *matched_non_empty_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_millis(350) {
+                        if let Some(spid) = auto_expanded_pid {
+                            let _ = ax::toggle_sidebar(spid);
+                        }
+                        dock_log(&format!(
+                            "Dock exec [{:?}] focused {:?} without overwriting existing draft",
+                            mode, item.display_title
+                        ));
+                        return;
+                    }
+                } else {
+                    matched_non_empty_since = None;
+                }
+            }
+            if switch_started_at.elapsed() >= Duration::from_millis(420) {
+                if let Some(rect) = fallback_link_rect.as_ref().copied() {
+                    let landed = ax::get_active_window_title()
+                        .map(|t| window_matches_item(&t, &item))
+                        .unwrap_or(false);
+                    fallback_link_rect = None;
+                    if !landed {
+                        ax::wait_for_modifiers_release(Duration::from_millis(250));
+                        ax::click_rect_center_and_restore(rect);
+                        dock_log(&format!(
+                            "Dock switch click fallback triggered for {:?}",
+                            item.display_title
+                        ));
+                    }
+                }
             }
             if Instant::now() >= deadline {
+                if let Some(spid) = auto_expanded_pid {
+                    let _ = ax::toggle_sidebar(spid);
+                }
+                dock_log(&format!(
+                    "Dock exec [{:?}] timed out verifying {:?} ({})",
+                    mode, item.display_title, last_state
+                ));
                 return;
             }
-            std::thread::sleep(Duration::from_millis(45));
+            std::thread::sleep(Duration::from_millis(50));
         }
     });
 }

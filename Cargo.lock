@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agy-ghost-prompt"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "libc",
  "objc2",
