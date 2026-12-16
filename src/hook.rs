@@ -47,6 +47,7 @@ extern "C" {
 }
 
 const SQLITE_OK: c_int = 0;
+const SQLITE_PERM: c_int = 3;
 const SQLITE_BUSY: c_int = 5;
 const SQLITE_LOCKED: c_int = 6;
 const SQLITE_READONLY: c_int = 8;
@@ -740,6 +741,20 @@ fn open_sqlite(db_path: &str, readwrite_query_only: bool) -> Result<*mut c_void,
     open_sqlite_with_timeout(db_path, readwrite_query_only, 1500)
 }
 
+/// Opens a SQLite database safely for read-only queries without triggering macOS `libsqlite3`
+/// WAL `-shm`/`-wal` OSLog errors: tries `SQLITE_OPEN_READWRITE` + `PRAGMA query_only = ON`
+/// first so WAL-mode databases can map `-shm` cleanly, falling back to `SQLITE_OPEN_READONLY`
+/// only when the database or directory is read-only.
+fn open_sqlite_readonly_safe(db_path: &str, busy_timeout_ms: c_int) -> Result<*mut c_void, c_int> {
+    match open_sqlite_with_timeout(db_path, true, busy_timeout_ms) {
+        Ok(db) => Ok(db),
+        Err(rc) if rc == SQLITE_READONLY || rc == SQLITE_CANTOPEN || rc == SQLITE_PERM => {
+            open_sqlite_with_timeout(db_path, false, busy_timeout_ms)
+        }
+        Err(rc) => Err(rc),
+    }
+}
+
 fn query_sqlite_meta_once(
     db_path: &str,
     conversation_id: &str,
@@ -798,7 +813,9 @@ fn query_sqlite_meta_once(
 }
 
 fn query_sqlite_meta(db_path: &str, conversation_id: &str) -> Result<Option<ConversationMeta>, ()> {
-    let mut readwrite_query_only = false;
+    // Open WAL-mode DBs RW + PRAGMA query_only=ON first to avoid macOS libsqlite3 -wal OSLog errors;
+    // fall back to SQLITE_OPEN_READONLY only if RW open fails on a read-only file/dir.
+    let mut readwrite_query_only = true;
     let mut last_rc: Option<c_int> = None;
 
     for attempt in 0..3 {
@@ -807,10 +824,10 @@ fn query_sqlite_meta(db_path: &str, conversation_id: &str) -> Result<Option<Conv
             Err(Ok(())) => return Err(()), // subagent
             Err(Err(rc)) => {
                 last_rc = Some(rc);
-                if (rc == SQLITE_READONLY || rc == SQLITE_CANTOPEN) && !readwrite_query_only {
-                    // WAL-mode DBs may briefly require opening RW (with PRAGMA query_only=ON)
-                    // to recreate/map -shm if the writer just closed or checkpointed.
-                    readwrite_query_only = true;
+                if (rc == SQLITE_READONLY || rc == SQLITE_CANTOPEN || rc == SQLITE_PERM)
+                    && readwrite_query_only
+                {
+                    readwrite_query_only = false;
                     continue;
                 }
                 if rc == SQLITE_BUSY || rc == SQLITE_LOCKED {
@@ -925,10 +942,10 @@ pub fn resolve_conversation_id_in_db(
     if is_generic_window_title(window_title) {
         return Ok(None);
     }
-    match resolve_conversation_id_in_db_once(db_path, window_title, false) {
+    match resolve_conversation_id_in_db_once(db_path, window_title, true) {
         Ok(val) => Ok(val),
-        Err(rc) if rc == SQLITE_READONLY || rc == SQLITE_CANTOPEN => {
-            resolve_conversation_id_in_db_once(db_path, window_title, true).map_err(|_| ())
+        Err(rc) if rc == SQLITE_READONLY || rc == SQLITE_CANTOPEN || rc == SQLITE_PERM => {
+            resolve_conversation_id_in_db_once(db_path, window_title, false).map_err(|_| ())
         }
         Err(_) => Err(()),
     }
@@ -958,15 +975,8 @@ pub fn recent_other_conversation_titles(exclude_conv_id: &str, limit: usize) -> 
     let Some(db_path) = conversation_summaries_db_path() else {
         return Vec::new();
     };
-    let db = match open_sqlite_with_timeout(&db_path, false, 50) {
-        Ok(d) => d,
-        Err(rc) if rc == SQLITE_READONLY || rc == SQLITE_CANTOPEN => {
-            match open_sqlite_with_timeout(&db_path, true, 50) {
-                Ok(d) => d,
-                Err(_) => return Vec::new(),
-            }
-        }
-        Err(_) => return Vec::new(),
+    let Ok(db) = open_sqlite_readonly_safe(&db_path, 50) else {
+        return Vec::new();
     };
     let sql = CString::new(
         "SELECT conversation_id, title FROM conversation_summaries \
@@ -1011,13 +1021,7 @@ pub fn live_title_for_conversation_fast(conversation_id: &str) -> Option<String>
         return None;
     }
     let db_path = conversation_summaries_db_path()?;
-    let db = match open_sqlite_with_timeout(&db_path, false, 40) {
-        Ok(d) => d,
-        Err(rc) if rc == SQLITE_READONLY || rc == SQLITE_CANTOPEN => {
-            open_sqlite_with_timeout(&db_path, true, 40).ok()?
-        }
-        Err(_) => return None,
-    };
+    let db = open_sqlite_readonly_safe(&db_path, 40).ok()?;
     let sql = CString::new(
         "SELECT title FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
     )
@@ -1058,15 +1062,8 @@ pub fn running_conversation_ids_fast() -> std::collections::HashSet<String> {
     let Some(db_path) = conversation_summaries_db_path() else {
         return out;
     };
-    let db = match open_sqlite_with_timeout(&db_path, false, 40) {
-        Ok(d) => d,
-        Err(rc) if rc == SQLITE_READONLY || rc == SQLITE_CANTOPEN => {
-            match open_sqlite_with_timeout(&db_path, true, 40) {
-                Ok(d) => d,
-                Err(_) => return out,
-            }
-        }
-        Err(_) => return out,
+    let Ok(db) = open_sqlite_readonly_safe(&db_path, 40) else {
+        return out;
     };
     let sql = CString::new(
         "SELECT conversation_id FROM conversation_summaries \
@@ -1149,13 +1146,14 @@ pub fn sqlite_title_belongs_to_other_conversation(
     if conversation_id.is_empty() || is_generic_window_title(window_title) {
         return false;
     }
-    let mut rw = false;
+    let mut rw = true;
     for attempt in 0..3 {
         match sqlite_title_belongs_to_other_conversation_once(db_path, window_title, conversation_id, rw)
         {
             Ok(val) => return val,
-            Err(rc) if (rc == SQLITE_READONLY || rc == SQLITE_CANTOPEN) && !rw => {
-                rw = true;
+            Err(rc) if (rc == SQLITE_READONLY || rc == SQLITE_CANTOPEN || rc == SQLITE_PERM) && rw =>
+            {
+                rw = false;
             }
             Err(rc) if rc == SQLITE_BUSY || rc == SQLITE_LOCKED => {
                 std::thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
@@ -1805,6 +1803,98 @@ mod tests {
             None
         );
 
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{}-wal", path_str));
+        let _ = fs::remove_file(format!("{}-shm", path_str));
+    }
+
+    #[test]
+    fn sqlite_readonly_safe_enforces_query_only_and_falls_back_on_readonly_file() {
+        use std::os::unix::fs::PermissionsExt;
+        const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
+
+        let path = std::env::temp_dir().join(format!(
+            "agy-ghost-wal-ro-test-{}-{}.db",
+            std::process::id(),
+            now_secs()
+        ));
+        let path_str = path.to_string_lossy().into_owned();
+        let c_path = CString::new(path_str.as_str()).unwrap();
+        let mut db: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                sqlite3_open_v2(
+                    c_path.as_ptr(),
+                    &mut db,
+                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                    ptr::null(),
+                )
+            },
+            SQLITE_OK
+        );
+        for sql in [
+            "PRAGMA journal_mode = WAL;",
+            "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0, parent_conversation_id text NOT NULL DEFAULT '', project_id text NOT NULL DEFAULT '', workspace_uris text NOT NULL DEFAULT '', last_modified_time text NOT NULL DEFAULT '');",
+            "INSERT INTO conversation_summaries VALUES ('conv-1', 'WAL Test', 0, '', '', '', '2026-12-16 12:00:00');",
+        ] {
+            let c_sql = CString::new(sql).unwrap();
+            let mut stmt: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                unsafe { sqlite3_prepare_v2(db, c_sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) },
+                SQLITE_OK
+            );
+            let step = unsafe { sqlite3_step(stmt) };
+            assert!(step == SQLITE_DONE || step == SQLITE_ROW);
+            unsafe { sqlite3_finalize(stmt) };
+        }
+        unsafe { sqlite3_close(db) };
+
+        // Remove -shm to mimic post-checkpoint WAL state; RW+query_only must succeed cleanly
+        let _ = fs::remove_file(format!("{}-shm", path_str));
+        let ro_db = open_sqlite_readonly_safe(&path_str, 200).expect("open WAL db");
+        let write_sql =
+            CString::new("INSERT INTO conversation_summaries VALUES ('conv-2','X',0,'','','','')")
+                .unwrap();
+        let mut stmt: *mut c_void = ptr::null_mut();
+        let prep = unsafe { sqlite3_prepare_v2(ro_db, write_sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) };
+        if prep == SQLITE_OK && !stmt.is_null() {
+            let step_rc = unsafe { sqlite3_step(stmt) };
+            unsafe { sqlite3_finalize(stmt) };
+            assert_eq!(step_rc, SQLITE_READONLY, "PRAGMA query_only=ON must block writes");
+        } else {
+            assert_eq!(prep, SQLITE_READONLY, "PRAGMA query_only=ON must block writes");
+        }
+        unsafe { sqlite3_close(ro_db) };
+
+        // Switch to rollback journal and chmod 0444 to test fallback to SQLITE_OPEN_READONLY
+        let mut db2: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { sqlite3_open_v2(c_path.as_ptr(), &mut db2, SQLITE_OPEN_READWRITE, ptr::null()) },
+            SQLITE_OK
+        );
+        let c_del = CString::new("PRAGMA journal_mode = DELETE;").unwrap();
+        let mut stmt2: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { sqlite3_prepare_v2(db2, c_del.as_ptr(), -1, &mut stmt2, ptr::null_mut()) },
+            SQLITE_OK
+        );
+        let _ = unsafe { sqlite3_step(stmt2) };
+        unsafe {
+            sqlite3_finalize(stmt2);
+            sqlite3_close(db2);
+        }
+        let _ = fs::remove_file(format!("{}-wal", path_str));
+        let _ = fs::remove_file(format!("{}-shm", path_str));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let meta = query_sqlite_meta(&path_str, "conv-1").unwrap().unwrap();
+        assert_eq!(meta.title.as_deref(), Some("WAL Test"));
+        assert_eq!(
+            resolve_conversation_id_in_db(&path_str, "WAL Test").unwrap(),
+            Some("conv-1".to_string())
+        );
+
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{}-wal", path_str));
         let _ = fs::remove_file(format!("{}-shm", path_str));

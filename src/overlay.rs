@@ -28,19 +28,561 @@ use objc2_foundation::{
     NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer,
 };
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::{c_void, CString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 static UPDATE_CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static MAIN_RL_PTR: AtomicUsize = AtomicUsize::new(0);
 static WAKEUP_SRC_PTR: AtomicUsize = AtomicUsize::new(0);
+static TAP_CMD_SRC_PTR: AtomicUsize = AtomicUsize::new(0);
+static TAP_PORT_PTR: AtomicUsize = AtomicUsize::new(0);
+static TAP_REENABLE_PENDING: AtomicBool = AtomicBool::new(false);
+
+const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
+const TAP_CMD_QUEUE_MAX_UNSWALLOWED: usize = 64;
+const TAP_TIMEOUT_WINDOW: Duration = Duration::from_secs(10);
+const TAP_TIMEOUT_LOG_COOLDOWN: Duration = Duration::from_secs(30);
+const TAP_TIMEOUT_BURST_THRESHOLD: usize = 3;
+const TAP_TIMEOUT_MAX_BACKOFF_SECS: u64 = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TapSnapshot {
+    ghost_dock_enabled: bool,
+    dock_visible: bool,
+    dock_editing: bool,
+    dock_searching: bool,
+    dock_has_search_query: bool,
+    dock_item_count: usize,
+    dock_selected_has_action: bool,
+    direct_action_chip_enabled: bool,
+    has_active_action: bool,
+    ui_visible: bool,
+    antigravity_active: bool,
+    inline_completion_enabled: bool,
+    picker_visible: bool,
+    active_present: bool,
+    active_inline_mode: bool,
+    active_suggestions_len: usize,
+    active_has_next_word: bool,
+    accept_key: AcceptKey,
+    accept_and_send_enabled: bool,
+}
+
+impl TapSnapshot {
+    const fn default_const() -> Self {
+        Self {
+            ghost_dock_enabled: false,
+            dock_visible: false,
+            dock_editing: false,
+            dock_searching: false,
+            dock_has_search_query: false,
+            dock_item_count: 0,
+            dock_selected_has_action: false,
+            direct_action_chip_enabled: false,
+            has_active_action: false,
+            ui_visible: false,
+            antigravity_active: false,
+            inline_completion_enabled: false,
+            picker_visible: false,
+            active_present: false,
+            active_inline_mode: false,
+            active_suggestions_len: 0,
+            active_has_next_word: false,
+            accept_key: AcceptKey::Tab,
+            accept_and_send_enabled: false,
+        }
+    }
+
+    fn from_state(st: &DaemonState) -> Self {
+        let (active_present, active_inline_mode, active_suggestions_len, active_has_next_word) =
+            match st.active.as_ref() {
+                Some(active) => {
+                    let has_word = active
+                        .insert_texts
+                        .get(active.selected_idx)
+                        .and_then(|s| next_word_chunk(s))
+                        .is_some();
+                    (
+                        true,
+                        active.inline_start_x.is_some(),
+                        active.suggestions.len(),
+                        has_word,
+                    )
+                }
+                None => (false, false, 0, false),
+            };
+        Self {
+            ghost_dock_enabled: st.user_config.ghost_dock,
+            dock_visible: st.dock_ui.visible,
+            dock_editing: st.dock_ui.editing,
+            dock_searching: st.dock_ui.searching,
+            dock_has_search_query: !st.dock_ui.search_query.is_empty(),
+            dock_item_count: st.dock_ui.visible_item_count(),
+            dock_selected_has_action: st.dock_ui.selected_has_action(),
+            direct_action_chip_enabled: st.user_config.direct_action_chip,
+            has_active_action: st.active_action.is_some(),
+            ui_visible: st.ui.visible,
+            antigravity_active: !st.last_window_title.is_empty(),
+            inline_completion_enabled: st.user_config.inline_completion,
+            picker_visible: st.picker_ui.visible,
+            active_present,
+            active_inline_mode,
+            active_suggestions_len,
+            active_has_next_word,
+            accept_key: st.user_config.parsed_accept_key(),
+            accept_and_send_enabled: st.user_config.accept_and_send,
+        }
+    }
+
+    fn clear_overlay_optimistically(&mut self) {
+        self.ui_visible = false;
+        self.picker_visible = false;
+        self.active_present = false;
+        self.active_inline_mode = false;
+        self.active_suggestions_len = 0;
+        self.active_has_next_word = false;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TapDecision {
+    PassThroughIgnore,
+    PassThroughForward,
+    SwallowAndForward,
+    SwallowToggleDock,
+}
+
+#[derive(Debug)]
+enum TapCommand {
+    ToggleGhostDock,
+    KeyEvent {
+        keycode: i64,
+        flags: u64,
+        swallowed: bool,
+    },
+    LogMessage(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TapDisableReason {
+    Timeout,
+    UserInput,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TapReenableAction {
+    ReenableNow,
+    ReenableAfter(Duration),
+}
+
+struct TapTimeoutTracker {
+    recent_timeouts: VecDeque<Instant>,
+    last_log_at: Option<Instant>,
+    suppressed_since_log: u32,
+}
+
+impl TapTimeoutTracker {
+    fn new() -> Self {
+        Self {
+            recent_timeouts: VecDeque::new(),
+            last_log_at: None,
+            suppressed_since_log: 0,
+        }
+    }
+
+    fn reset_burst(&mut self) {
+        self.recent_timeouts.clear();
+    }
+
+    fn record(
+        &mut self,
+        now: Instant,
+        reason: TapDisableReason,
+    ) -> (TapReenableAction, Option<String>) {
+        let (action, detail) = match reason {
+            TapDisableReason::UserInput => (
+                TapReenableAction::ReenableNow,
+                "event tap disabled by user input; re-enabling".to_string(),
+            ),
+            TapDisableReason::Timeout => {
+                while let Some(&front) = self.recent_timeouts.front() {
+                    if now.saturating_duration_since(front) > TAP_TIMEOUT_WINDOW {
+                        self.recent_timeouts.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                self.recent_timeouts.push_back(now);
+                let burst = self.recent_timeouts.len();
+                if burst < TAP_TIMEOUT_BURST_THRESHOLD {
+                    (
+                        TapReenableAction::ReenableNow,
+                        format!(
+                            "event tap disabled by timeout (burst={}/10s); re-enabling immediately",
+                            burst
+                        ),
+                    )
+                } else {
+                    let shift = (burst - TAP_TIMEOUT_BURST_THRESHOLD).min(5) as u32;
+                    let delay_secs = (1u64 << shift).min(TAP_TIMEOUT_MAX_BACKOFF_SECS);
+                    (
+                        TapReenableAction::ReenableAfter(Duration::from_secs(delay_secs)),
+                        format!(
+                            "event tap disabled by timeout (burst={}/10s); backing off {}s before re-enabling",
+                            burst, delay_secs
+                        ),
+                    )
+                }
+            }
+        };
+
+        let should_log = self
+            .last_log_at
+            .map(|t| now.saturating_duration_since(t) >= TAP_TIMEOUT_LOG_COOLDOWN)
+            .unwrap_or(true);
+        let log_msg = if should_log {
+            let suppressed = self.suppressed_since_log;
+            self.suppressed_since_log = 0;
+            self.last_log_at = Some(now);
+            if suppressed > 0 {
+                Some(format!("{} (+{} suppressed)", detail, suppressed))
+            } else {
+                Some(detail)
+            }
+        } else {
+            self.suppressed_since_log = self.suppressed_since_log.saturating_add(1);
+            None
+        };
+
+        (action, log_msg)
+    }
+}
+
+static TAP_SNAPSHOT: Mutex<TapSnapshot> = Mutex::new(TapSnapshot::default_const());
+static TAP_CMD_QUEUE: OnceLock<Mutex<VecDeque<TapCommand>>> = OnceLock::new();
+static TAP_TIMEOUT_TRACKER: OnceLock<Mutex<TapTimeoutTracker>> = OnceLock::new();
+
+fn publish_tap_snapshot(st: &DaemonState) {
+    let snap = TapSnapshot::from_state(st);
+    let mut guard = TAP_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = snap;
+}
+
+fn enqueue_tap_command(cmd: TapCommand) {
+    let q = TAP_CMD_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()));
+    {
+        let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= TAP_CMD_QUEUE_MAX_UNSWALLOWED
+            && matches!(cmd, TapCommand::KeyEvent { swallowed: false, .. })
+        {
+            return;
+        }
+        guard.push_back(cmd);
+    }
+    let rl = MAIN_RL_PTR.load(Ordering::Acquire) as CFRunLoopRef;
+    let src = TAP_CMD_SRC_PTR.load(Ordering::Acquire) as CFRunLoopSourceRef;
+    if !rl.is_null() && !src.is_null() {
+        unsafe {
+            CFRunLoopSourceSignal(src);
+            CFRunLoopWakeUp(rl);
+        }
+    }
+}
+
+fn reenable_event_tap_now(reset_burst: bool) {
+    if reset_burst {
+        let tracker = TAP_TIMEOUT_TRACKER.get_or_init(|| Mutex::new(TapTimeoutTracker::new()));
+        let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reset_burst();
+    }
+    let port = TAP_PORT_PTR.load(Ordering::Acquire) as CFMachPortRef;
+    if !port.is_null() {
+        unsafe { CGEventTapEnable(port, true) };
+    }
+}
+
+fn schedule_tap_reenable(delay: Duration) {
+    if TAP_REENABLE_PENDING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("agy-ghost-tap-reenable".to_string())
+        .spawn(move || {
+            std::thread::sleep(delay);
+            TAP_REENABLE_PENDING.store(false, Ordering::Release);
+            let port = TAP_PORT_PTR.load(Ordering::Acquire) as CFMachPortRef;
+            if !port.is_null() {
+                unsafe { CGEventTapEnable(port, true) };
+            }
+        });
+}
+
+/// Pure, lock-free-compatible event decision executed on the dedicated `CGEventTap` thread.
+/// Performs zero AppKit, AX IPC, file I/O, sleep, or `CGEventPost` work.
+fn decide_tap_event(
+    snap: &mut TapSnapshot,
+    keycode: i64,
+    flags: u64,
+    dock_exec_in_flight: bool,
+) -> TapDecision {
+    let shift_only = (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0
+        && (flags
+            & (K_CG_EVENT_FLAG_MASK_COMMAND
+                | K_CG_EVENT_FLAG_MASK_CONTROL
+                | K_CG_EVENT_FLAG_MASK_ALTERNATE))
+            == 0;
+    let option_only = (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0
+        && (flags
+            & (K_CG_EVENT_FLAG_MASK_COMMAND
+                | K_CG_EVENT_FLAG_MASK_CONTROL
+                | K_CG_EVENT_FLAG_MASK_SHIFT))
+            == 0;
+    let option_shift_only = (flags & (K_CG_EVENT_FLAG_MASK_ALTERNATE | K_CG_EVENT_FLAG_MASK_SHIFT))
+        == (K_CG_EVENT_FLAG_MASK_ALTERNATE | K_CG_EVENT_FLAG_MASK_SHIFT)
+        && (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL)) == 0;
+    let cmd_only = (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0
+        && (flags & (K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_ALTERNATE)) == 0;
+    let has_mods = (flags
+        & (K_CG_EVENT_FLAG_MASK_COMMAND
+            | K_CG_EVENT_FLAG_MASK_CONTROL
+            | K_CG_EVENT_FLAG_MASK_ALTERNATE
+            | K_CG_EVENT_FLAG_MASK_SHIFT))
+        != 0;
+
+    // Global Multi-Chat Ghost Dock hotkey: Option+Shift+G
+    if option_shift_only && keycode == KEYCODE_G && snap.ghost_dock_enabled {
+        snap.dock_visible = !snap.dock_visible;
+        snap.dock_editing = false;
+        snap.dock_searching = false;
+        return TapDecision::SwallowToggleDock;
+    }
+
+    // 1. Multi-Chat Ghost Dock modal navigation
+    if snap.dock_visible {
+        if dock_exec_in_flight {
+            return TapDecision::PassThroughIgnore;
+        }
+        let is_return = keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER;
+        if snap.dock_editing {
+            if keycode == KEYCODE_ESCAPE && !has_mods {
+                snap.dock_editing = false;
+                return TapDecision::SwallowAndForward;
+            }
+            if is_return && (option_shift_only || option_only || !has_mods) {
+                snap.dock_editing = false;
+                if !option_shift_only {
+                    snap.dock_visible = false;
+                }
+                return TapDecision::SwallowAndForward;
+            }
+            return TapDecision::PassThroughIgnore;
+        }
+        if snap.dock_searching {
+            if keycode == KEYCODE_ESCAPE && !has_mods {
+                if snap.dock_has_search_query {
+                    snap.dock_has_search_query = false;
+                    snap.dock_searching = false;
+                } else {
+                    snap.dock_searching = false;
+                    snap.dock_visible = false;
+                }
+                return TapDecision::SwallowAndForward;
+            }
+            if ((keycode == KEYCODE_DOWN || keycode == KEYCODE_UP) && !has_mods)
+                || (keycode == KEYCODE_TAB && shift_only)
+            {
+                return TapDecision::SwallowAndForward;
+            }
+            if is_return && option_shift_only {
+                return TapDecision::SwallowAndForward;
+            }
+            if (is_return && (option_only || !has_mods)) || (keycode == KEYCODE_TAB && !has_mods) {
+                snap.dock_searching = false;
+                snap.dock_visible = false;
+                return TapDecision::SwallowAndForward;
+            }
+            return TapDecision::PassThroughIgnore;
+        }
+        if keycode == KEYCODE_ESCAPE && !has_mods {
+            if snap.dock_has_search_query {
+                snap.dock_has_search_query = false;
+            } else {
+                snap.dock_visible = false;
+            }
+            return TapDecision::SwallowAndForward;
+        }
+        if ((keycode == KEYCODE_DOWN
+            || keycode == KEYCODE_UP
+            || keycode == KEYCODE_RIGHT
+            || keycode == KEYCODE_LEFT)
+            && !has_mods)
+            || (keycode == KEYCODE_TAB && shift_only)
+        {
+            return TapDecision::SwallowAndForward;
+        }
+        if is_return && option_shift_only {
+            return TapDecision::SwallowAndForward;
+        }
+        if (is_return && (option_only || !has_mods)) || (keycode == KEYCODE_TAB && !has_mods) {
+            snap.dock_visible = false;
+            return TapDecision::SwallowAndForward;
+        }
+        if keycode == KEYCODE_E && !has_mods {
+            if snap.dock_item_count > 0 {
+                snap.dock_editing = true;
+            }
+            return TapDecision::SwallowAndForward;
+        }
+        if (keycode == KEYCODE_SLASH && !has_mods) || (keycode == KEYCODE_F && cmd_only) {
+            snap.dock_searching = true;
+            return TapDecision::SwallowAndForward;
+        }
+        if matches!(
+            keycode,
+            KEYCODE_F
+                | KEYCODE_R
+                | KEYCODE_BACKSPACE
+                | KEYCODE_FORWARD_DELETE
+                | KEYCODE_SPACE
+        ) && !has_mods
+        {
+            return TapDecision::SwallowAndForward;
+        }
+        if keycode == KEYCODE_O && option_shift_only {
+            return TapDecision::SwallowAndForward;
+        }
+        if keycode == KEYCODE_O && option_only {
+            if snap.dock_selected_has_action {
+                snap.dock_visible = false;
+            }
+            return TapDecision::SwallowAndForward;
+        }
+        if keycode == KEYCODE_P && option_only {
+            snap.dock_visible = false;
+            return TapDecision::SwallowAndForward;
+        }
+        if !has_mods {
+            if let Some(idx) = digit_index_from_keycode(keycode) {
+                if idx < snap.dock_item_count {
+                    snap.dock_visible = false;
+                    return TapDecision::SwallowAndForward;
+                }
+            }
+        }
+        return TapDecision::PassThroughIgnore;
+    }
+
+    // 2. Direct Action Chip hotkey (Option+O)
+    if option_only
+        && keycode == KEYCODE_O
+        && snap.direct_action_chip_enabled
+        && snap.has_active_action
+    {
+        return TapDecision::SwallowAndForward;
+    }
+
+    // 3. No overlay visible: zero-work fast path when Antigravity is not active
+    if !snap.ui_visible {
+        if !snap.antigravity_active {
+            return TapDecision::PassThroughIgnore;
+        }
+        if (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER) && !has_mods {
+            return TapDecision::PassThroughForward;
+        }
+        if is_delete_or_undo_key(keycode, flags) {
+            return TapDecision::PassThroughForward;
+        }
+        if snap.inline_completion_enabled
+            && (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL)) == 0
+            && !matches!(keycode, KEYCODE_ESCAPE | KEYCODE_TAB)
+        {
+            return TapDecision::PassThroughForward;
+        }
+        return TapDecision::PassThroughIgnore;
+    }
+
+    if !snap.active_present {
+        return TapDecision::PassThroughIgnore;
+    }
+
+    // 4a. Quick 1/2/3 pick while Stacked 3-Option Popover is open on empty composer
+    if snap.picker_visible && !snap.active_inline_mode && !has_mods {
+        if let Some(idx) = digit_index_from_keycode(keycode) {
+            if idx < snap.active_suggestions_len {
+                snap.clear_overlay_optimistically();
+                return TapDecision::SwallowAndForward;
+            }
+        }
+    }
+
+    // 4b. Cycle suggestions
+    if snap.active_suggestions_len > 1
+        && ((keycode == KEYCODE_TAB && shift_only)
+            || ((keycode == KEYCODE_DOWN || keycode == KEYCODE_UP) && !has_mods))
+    {
+        return TapDecision::SwallowAndForward;
+    }
+
+    // 4c. Option+Right word-by-word accept
+    if option_only && keycode == KEYCODE_RIGHT && snap.active_has_next_word {
+        snap.clear_overlay_optimistically();
+        return TapDecision::SwallowAndForward;
+    }
+
+    // 4d. Option+Tab Accept & Send
+    if snap.accept_and_send_enabled && keycode == KEYCODE_TAB && option_only {
+        snap.clear_overlay_optimistically();
+        return TapDecision::SwallowAndForward;
+    }
+
+    // 4e. Plain Accept key
+    if snap.accept_key.matches_keycode(keycode) && !has_mods {
+        snap.clear_overlay_optimistically();
+        return TapDecision::SwallowAndForward;
+    }
+
+    // 4f. Escape dismiss (passes through while hiding overlay)
+    if keycode == KEYCODE_ESCAPE && !has_mods {
+        snap.clear_overlay_optimistically();
+        return TapDecision::PassThroughForward;
+    }
+
+    // 4g. Inline Return / Delete / Cmd+V
+    if (snap.active_inline_mode
+        && (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER)
+        && !has_mods)
+        || (snap.active_inline_mode && is_delete_or_undo_key(keycode, flags))
+        || (cmd_only && keycode == KEYCODE_V)
+    {
+        snap.clear_overlay_optimistically();
+        return TapDecision::PassThroughForward;
+    }
+
+    // 4h. No-op keys on empty composer keep overlay visible
+    if !snap.active_inline_mode && is_noop_on_empty_composer(keycode, flags, snap.accept_key) {
+        return TapDecision::PassThroughIgnore;
+    }
+
+    // 4i. Typing hides overlay (and arms inline completion check)
+    if (flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL)) == 0 {
+        snap.clear_overlay_optimistically();
+        return TapDecision::PassThroughForward;
+    }
+
+    // 4j. Global Cmd/Ctrl shortcuts pass through untouched
+    TapDecision::PassThroughIgnore
+}
 
 /// Wakes the daemon's main `CFRunLoop` from any background thread with zero idle polling.
 pub fn wake_main_loop() {
@@ -427,6 +969,7 @@ extern "C" {
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     fn CFRunLoopWakeUp(rl: CFRunLoopRef);
+    fn CFRunLoopRun();
     fn CFRelease(cf: *const c_void);
 }
 
@@ -1715,6 +2258,7 @@ fn update_config_live<F: FnOnce(&mut UserConfig)>(mtm: MainThreadMarker, f: F) {
                 st.active = None;
                 st.active_action = None;
             }
+            publish_tap_snapshot(st);
         }
     });
     prefs::refresh_if_open(mtm);
@@ -1846,7 +2390,6 @@ struct DaemonState {
     accepted_batches: HashSet<(u64, String)>,
     active: Option<ActiveSuggestion>,
     active_action: Option<(Rect, ActionChip)>,
-    tap_port: CFMachPortRef,
     event_target: Retained<EventTarget>,
     pending_timer: Option<Retained<NSTimer>>,
     _update_timer: Option<Retained<NSTimer>>,
@@ -2006,14 +2549,17 @@ pub fn request_dock_click_dispatch() {
         if let Some((msg, kind)) = toasts.pop() {
             st.toast_ui.show(mtm, &msg, kind, dark);
         }
+        publish_tap_snapshot(st);
     });
 
     for (item, mode) in exec_queue {
         dock::execute_dock_action(item, mode);
     }
     for path in open_paths {
-        let ok = dock::open_action_path(&path);
-        daemon_log(&format!("Direct action open (ok={}): {:?}", ok, path));
+        std::thread::spawn(move || {
+            let ok = dock::open_action_path(&path);
+            daemon_log(&format!("Direct action open (ok={}): {:?}", ok, path));
+        });
     }
 }
 
@@ -2025,6 +2571,7 @@ fn toggle_ghost_dock(mtm: MainThreadMarker, force_open: bool) {
         };
         if st.dock_ui.visible && !force_open {
             st.dock_ui.hide();
+            publish_tap_snapshot(st);
             return false;
         }
         // Always refresh state.json when opening Ghost Dock so counts/titles are exact
@@ -2036,6 +2583,7 @@ fn toggle_ghost_dock(mtm: MainThreadMarker, force_open: bool) {
         st.picker_ui.hide();
         st.dock_ui
             .open(mtm, &st.ghost_state, st.user_config.max_age_secs, dark);
+        publish_tap_snapshot(st);
         true
     });
     if opened {
@@ -2207,6 +2755,31 @@ extern "C" fn kqueue_wakeup_perform(_info: *mut c_void) {
     schedule_refresh(0.02);
 }
 
+extern "C" fn tap_command_wakeup_perform(_info: *mut c_void) {
+    let cmds: Vec<TapCommand> = {
+        let Some(q) = TAP_CMD_QUEUE.get() else {
+            return;
+        };
+        let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain(..).collect()
+    };
+    if cmds.is_empty() {
+        return;
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    for cmd in cmds {
+        match cmd {
+            TapCommand::LogMessage(msg) => daemon_log(&msg),
+            TapCommand::ToggleGhostDock => toggle_ghost_dock(mtm, false),
+            TapCommand::KeyEvent { keycode, flags, .. } => {
+                process_key_event_on_main(mtm, keycode, flags);
+            }
+        }
+    }
+}
+
 extern "C" fn event_tap_callback(
     _proxy: CGEventTapProxy,
     event_type: u32,
@@ -2216,13 +2789,30 @@ extern "C" fn event_tap_callback(
     if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
         || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
     {
-        STATE.with(|cell| {
-            if let Some(ref st) = *cell.borrow() {
-                if !st.tap_port.is_null() {
-                    unsafe { CGEventTapEnable(st.tap_port, true) };
+        let reason = if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
+            TapDisableReason::Timeout
+        } else {
+            TapDisableReason::UserInput
+        };
+        let (action, log_msg) = {
+            let tracker = TAP_TIMEOUT_TRACKER.get_or_init(|| Mutex::new(TapTimeoutTracker::new()));
+            let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+            guard.record(Instant::now(), reason)
+        };
+        if let Some(msg) = log_msg {
+            enqueue_tap_command(TapCommand::LogMessage(msg));
+        }
+        match action {
+            TapReenableAction::ReenableNow => {
+                let port = TAP_PORT_PTR.load(Ordering::Acquire) as CFMachPortRef;
+                if !port.is_null() {
+                    unsafe { CGEventTapEnable(port, true) };
                 }
             }
-        });
+            TapReenableAction::ReenableAfter(delay) => {
+                schedule_tap_reenable(delay);
+            }
+        }
         return event;
     }
 
@@ -2230,8 +2820,79 @@ extern "C" fn event_tap_callback(
         return event;
     }
 
+    // Never intercept or trigger refreshes on our own synthetic Unicode/Return events
+    let user_data = unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) };
+    if user_data == ax::AGY_SYNTHETIC_EVENT_TAG {
+        return event;
+    }
+
     let keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
     let flags = unsafe { CGEventGetFlags(event) };
+    let dock_in_flight = dock::is_exec_in_flight();
+
+    let decision = {
+        let mut guard = TAP_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+        decide_tap_event(&mut guard, keycode, flags, dock_in_flight)
+    };
+
+    match decision {
+        TapDecision::PassThroughIgnore => event,
+        TapDecision::PassThroughForward => {
+            enqueue_tap_command(TapCommand::KeyEvent {
+                keycode,
+                flags,
+                swallowed: false,
+            });
+            event
+        }
+        TapDecision::SwallowAndForward => {
+            enqueue_tap_command(TapCommand::KeyEvent {
+                keycode,
+                flags,
+                swallowed: true,
+            });
+            ptr::null_mut()
+        }
+        TapDecision::SwallowToggleDock => {
+            enqueue_tap_command(TapCommand::ToggleGhostDock);
+            ptr::null_mut()
+        }
+    }
+}
+
+fn spawn_accept_insertion(p: AcceptPayload) {
+    let _ = std::thread::Builder::new()
+        .name("agy-ghost-insert".to_string())
+        .spawn(move || {
+            if let Some(composer) = ax::inspect_composer(p.pid) {
+                let ok = if p.and_send {
+                    ax::insert_and_submit(&composer, &p.insert_text)
+                } else {
+                    ax::insert_into_composer(&composer, &p.insert_text)
+                };
+                daemon_log(&format!(
+                    "Accepted (inserted={}, sent={}): {:?}",
+                    ok,
+                    ok && p.and_send,
+                    p.insert_text
+                ));
+                if ok && p.first_accept {
+                    stats::record_accepted(&p.full_text, p.and_send);
+                    if !p.conv_id.is_empty() && p.conv_id != "test" {
+                        learning::record_accepted_offer(
+                            &p.conv_id,
+                            &p.full_text,
+                            p.project_key.as_deref(),
+                        );
+                    }
+                }
+            } else {
+                daemon_log("Accepted but composer not found");
+            }
+        });
+}
+
+fn process_key_event_on_main(mtm: MainThreadMarker, keycode: i64, flags: u64) {
     let shift_only = (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0
         && (flags
             & (K_CG_EVENT_FLAG_MASK_COMMAND
@@ -2256,23 +2917,6 @@ extern "C" fn event_tap_callback(
             | K_CG_EVENT_FLAG_MASK_SHIFT))
         != 0;
 
-    // Global Multi-Chat Ghost Dock hotkey: Option+Shift+G (works from any macOS app!)
-    if option_shift_only && keycode == KEYCODE_G {
-        let enabled = STATE.with(|cell| {
-            cell.borrow()
-                .as_ref()
-                .map(|s| s.user_config.ghost_dock)
-                .unwrap_or(false)
-        });
-        if enabled {
-            if let Some(mtm) = MainThreadMarker::new() {
-                toggle_ghost_dock(mtm, false);
-            }
-            return ptr::null_mut();
-        }
-    }
-
-    let mut swallow = false;
     let mut to_insert: Option<AcceptPayload> = None;
     let mut to_insert_word: Option<(i32, String)> = None;
     let mut to_open_action: Option<String> = None;
@@ -2290,6 +2934,7 @@ extern "C" fn event_tap_callback(
             return;
         };
 
+        let mut handle = |st: &mut DaemonState| {
         // 1. Multi-Chat Ghost Dock modal navigation (takes priority while open)
         if st.dock_ui.visible {
             // Never intercept our own synthetic Unicode/Return events during InsertAndStay dispatch
@@ -2300,34 +2945,22 @@ extern "C" fn event_tap_callback(
             // 1a. Inline quick-edit mode (`E`): let regular typing pass straight to NSTextField
             if st.dock_ui.editing {
                 if keycode == KEYCODE_ESCAPE && !has_mods {
-                    if let Some(mtm) = MainThreadMarker::new() {
-                        st.dock_ui.exit_edit_mode(mtm, true);
-                    }
-                    swallow = true;
+                    st.dock_ui.exit_edit_mode(mtm, true);
                 } else if is_return && option_shift_only {
-                    if let Some(mtm) = MainThreadMarker::new() {
-                        if let Some(item) = st.dock_ui.take_edited_item(mtm) {
-                            st.dock_ui.suspend_for_dispatch();
-                            dock_exec = Some((item, DockExecuteMode::InsertAndStay));
-                        }
+                    if let Some(item) = st.dock_ui.take_edited_item(mtm) {
+                        st.dock_ui.suspend_for_dispatch();
+                        dock_exec = Some((item, DockExecuteMode::InsertAndStay));
                     }
-                    swallow = true;
                 } else if is_return && option_only {
-                    if let Some(mtm) = MainThreadMarker::new() {
-                        if let Some(item) = st.dock_ui.take_edited_item(mtm) {
-                            st.dock_ui.hide();
-                            dock_exec = Some((item, DockExecuteMode::InsertAndSend));
-                        }
+                    if let Some(item) = st.dock_ui.take_edited_item(mtm) {
+                        st.dock_ui.hide();
+                        dock_exec = Some((item, DockExecuteMode::InsertAndSend));
                     }
-                    swallow = true;
                 } else if is_return && !has_mods {
-                    if let Some(mtm) = MainThreadMarker::new() {
-                        if let Some(item) = st.dock_ui.take_edited_item(mtm) {
-                            st.dock_ui.hide();
-                            dock_exec = Some((item, DockExecuteMode::Insert));
-                        }
+                    if let Some(item) = st.dock_ui.take_edited_item(mtm) {
+                        st.dock_ui.hide();
+                        dock_exec = Some((item, DockExecuteMode::Insert));
                     }
-                    swallow = true;
                 }
                 return;
             }
@@ -2335,51 +2968,35 @@ extern "C" fn event_tap_callback(
             // 1b. Live search filter mode (`/` or `Cmd+F`): let typing hit search NSTextField
             if st.dock_ui.searching {
                 if keycode == KEYCODE_ESCAPE && !has_mods {
-                    if let Some(mtm) = MainThreadMarker::new() {
-                        if !st.dock_ui.clear_or_exit_search(mtm) {
-                            st.dock_ui.hide();
-                        }
+                    if !st.dock_ui.clear_or_exit_search(mtm) {
+                        st.dock_ui.hide();
                     }
-                    swallow = true;
                 } else if keycode == KEYCODE_DOWN && !has_mods {
-                    if let Some(mtm) = MainThreadMarker::new() {
-                        st.dock_ui.move_selection(mtm, 1);
-                    }
-                    swallow = true;
+                    st.dock_ui.move_selection(mtm, 1);
                 } else if keycode == KEYCODE_UP && !has_mods {
-                    if let Some(mtm) = MainThreadMarker::new() {
-                        st.dock_ui.move_selection(mtm, -1);
-                    }
-                    swallow = true;
+                    st.dock_ui.move_selection(mtm, -1);
                 } else if keycode == KEYCODE_TAB && shift_only {
-                    if let Some(mtm) = MainThreadMarker::new() {
-                        st.dock_ui.cycle_selected_suggestion(mtm, 1);
-                    }
-                    swallow = true;
+                    st.dock_ui.cycle_selected_suggestion(mtm, 1);
                 } else if is_return && option_shift_only {
                     if let Some(item) = st.dock_ui.selected_item() {
                         st.dock_ui.suspend_for_dispatch();
                         dock_exec = Some((item, DockExecuteMode::InsertAndStay));
                     }
-                    swallow = true;
                 } else if is_return && option_only {
                     if let Some(item) = st.dock_ui.selected_item() {
                         st.dock_ui.hide();
                         dock_exec = Some((item, DockExecuteMode::InsertAndSend));
                     }
-                    swallow = true;
                 } else if is_return && !has_mods {
                     if let Some(item) = st.dock_ui.selected_item() {
                         st.dock_ui.hide();
                         dock_exec = Some((item, DockExecuteMode::Insert));
                     }
-                    swallow = true;
                 } else if keycode == KEYCODE_TAB && !has_mods {
                     if let Some(item) = st.dock_ui.selected_item() {
                         st.dock_ui.hide();
                         dock_exec = Some((item, DockExecuteMode::FocusOnly));
                     }
-                    swallow = true;
                 }
                 return;
             }
@@ -2387,107 +3004,73 @@ extern "C" fn event_tap_callback(
             // 1c. Standard non-activating command palette navigation
             if keycode == KEYCODE_ESCAPE && !has_mods {
                 if !st.dock_ui.search_query.is_empty() {
-                    if let Some(mtm) = MainThreadMarker::new() {
-                        let _ = st.dock_ui.clear_or_exit_search(mtm);
-                    }
+                    let _ = st.dock_ui.clear_or_exit_search(mtm);
                 } else {
                     st.dock_ui.hide();
                 }
-                swallow = true;
             } else if keycode == KEYCODE_DOWN && !has_mods {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    st.dock_ui.move_selection(mtm, 1);
-                }
-                swallow = true;
+                st.dock_ui.move_selection(mtm, 1);
             } else if keycode == KEYCODE_UP && !has_mods {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    st.dock_ui.move_selection(mtm, -1);
-                }
-                swallow = true;
+                st.dock_ui.move_selection(mtm, -1);
             } else if (keycode == KEYCODE_RIGHT && !has_mods) || (keycode == KEYCODE_TAB && shift_only)
             {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    st.dock_ui.cycle_selected_suggestion(mtm, 1);
-                }
-                swallow = true;
+                st.dock_ui.cycle_selected_suggestion(mtm, 1);
             } else if keycode == KEYCODE_LEFT && !has_mods {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    st.dock_ui.cycle_selected_suggestion(mtm, -1);
-                }
-                swallow = true;
+                st.dock_ui.cycle_selected_suggestion(mtm, -1);
             } else if is_return && option_shift_only {
                 if let Some(item) = st.dock_ui.selected_item() {
                     st.dock_ui.suspend_for_dispatch();
                     dock_exec = Some((item, DockExecuteMode::InsertAndStay));
                 }
-                swallow = true;
             } else if is_return && option_only {
                 if let Some(item) = st.dock_ui.selected_item() {
                     st.dock_ui.hide();
                     dock_exec = Some((item, DockExecuteMode::InsertAndSend));
                 }
-                swallow = true;
             } else if is_return && !has_mods {
                 if let Some(item) = st.dock_ui.selected_item() {
                     st.dock_ui.hide();
                     dock_exec = Some((item, DockExecuteMode::Insert));
                 }
-                swallow = true;
             } else if keycode == KEYCODE_TAB && !has_mods {
                 if let Some(item) = st.dock_ui.selected_item() {
                     st.dock_ui.hide();
                     dock_exec = Some((item, DockExecuteMode::FocusOnly));
                 }
-                swallow = true;
             } else if keycode == KEYCODE_E && !has_mods {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    let _ = st.dock_ui.enter_edit_mode(mtm);
-                }
-                swallow = true;
+                let _ = st.dock_ui.enter_edit_mode(mtm);
             } else if (keycode == KEYCODE_SLASH && !has_mods) || (keycode == KEYCODE_F && cmd_only)
             {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    st.dock_ui.enter_search_mode(mtm);
-                }
-                swallow = true;
+                st.dock_ui.enter_search_mode(mtm);
             } else if keycode == KEYCODE_F && !has_mods {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    let recent = st.dock_ui.toggle_recent_filter(mtm);
-                    dock_toast = Some((
-                        if recent {
-                            "Showing chats from last 4h".to_string()
-                        } else {
-                            "Showing all ready chats".to_string()
-                        },
-                        ToastKind::Info,
-                    ));
-                }
-                swallow = true;
+                let recent = st.dock_ui.toggle_recent_filter(mtm);
+                dock_toast = Some((
+                    if recent {
+                        "Showing chats from last 4h".to_string()
+                    } else {
+                        "Showing all ready chats".to_string()
+                    },
+                    ToastKind::Info,
+                ));
             } else if keycode == KEYCODE_R && !has_mods {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    match st.dock_ui.regenerate_selected(mtm) {
-                        Ok(title) => {
-                            dock_toast = Some((format!("Regenerating {}...", title), ToastKind::Info));
-                        }
-                        Err(err) => {
-                            dock_toast = Some((err, ToastKind::Warning));
-                        }
+                match st.dock_ui.regenerate_selected(mtm) {
+                    Ok(title) => {
+                        dock_toast = Some((format!("Regenerating {}...", title), ToastKind::Info));
+                    }
+                    Err(err) => {
+                        dock_toast = Some((err, ToastKind::Warning));
                     }
                 }
-                swallow = true;
             } else if (keycode == KEYCODE_BACKSPACE || keycode == KEYCODE_FORWARD_DELETE)
                 && !has_mods
             {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    if let Some(title) = st.dock_ui.dismiss_selected(mtm) {
-                        st.ghost_state = load_state();
-                        st.state_mtime = fs::metadata(state_path())
-                            .ok()
-                            .and_then(|m| m.modified().ok());
-                        dock_toast = Some((format!("Dismissed {}", title), ToastKind::Info));
-                    }
+                if let Some(title) = st.dock_ui.dismiss_selected(mtm) {
+                    st.ghost_state = load_state();
+                    st.state_mtime = fs::metadata(state_path())
+                        .ok()
+                        .and_then(|m| m.modified().ok());
+                    dock_toast = Some((format!("Dismissed {}", title), ToastKind::Info));
                 }
-                swallow = true;
             } else if keycode == KEYCODE_SPACE && !has_mods {
                 if let Some((opened, label)) = st.dock_ui.toggle_quicklook_selected() {
                     if opened {
@@ -2499,14 +3082,10 @@ extern "C" fn event_tap_callback(
                 } else {
                     dock_toast = Some(("No file to preview on this chat".to_string(), ToastKind::Info));
                 }
-                swallow = true;
             } else if keycode == KEYCODE_O && option_shift_only {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    if let Some(label) = st.dock_ui.cycle_selected_action(mtm) {
-                        dock_toast = Some((format!("Selected {}", label), ToastKind::Info));
-                    }
+                if let Some(label) = st.dock_ui.cycle_selected_action(mtm) {
+                    dock_toast = Some((format!("Selected {}", label), ToastKind::Info));
                 }
-                swallow = true;
             } else if keycode == KEYCODE_O && option_only {
                 if let Some(act) = st
                     .dock_ui
@@ -2516,17 +3095,14 @@ extern "C" fn event_tap_callback(
                     st.dock_ui.hide();
                     to_open_action = Some(act.path);
                 }
-                swallow = true;
             } else if keycode == KEYCODE_P && option_only {
                 st.dock_ui.hide();
                 open_prefs_now = true;
-                swallow = true;
             } else if !has_mods {
                 if let Some(idx) = digit_index_from_keycode(keycode) {
                     if let Some(item) = st.dock_ui.item_at(idx) {
                         st.dock_ui.hide();
                         dock_exec = Some((item, DockExecuteMode::Insert));
-                        swallow = true;
                     }
                 }
             }
@@ -2537,7 +3113,6 @@ extern "C" fn event_tap_callback(
         if option_only && keycode == KEYCODE_O && st.user_config.direct_action_chip {
             if let Some((_, ref chip)) = st.active_action {
                 to_open_action = Some(chip.path.clone());
-                swallow = true;
                 return;
             }
         }
@@ -2596,7 +3171,6 @@ extern "C" fn event_tap_callback(
                 if idx < active.suggestions.len() {
                     if let Some(payload) = accept_active_at_index(st, idx, false) {
                         to_insert = Some(payload);
-                        swallow = true;
                         return;
                     }
                 }
@@ -2635,27 +3209,24 @@ extern "C" fn event_tap_callback(
             let inline_x = active.inline_start_x;
             let is_test = active.is_test;
             let accept_key = st.user_config.parsed_accept_key();
-            if let Some(mtm) = MainThreadMarker::new() {
-                let dark = detect_dark_mode(mtm);
-                st.ui
-                    .show(mtm, rect, &text, accept_key, idx, len, inline_x, false);
-                if st.user_config.stacked_picker && full_list.len() > 1 {
-                    st.picker_ui
-                        .show(mtm, rect, &full_list, idx, inline_x.is_some(), dark);
-                    if let Some((chip_rect, ref chip)) = st.active_action {
-                        st.action_chip_ui.show(
-                            mtm,
-                            chip_rect,
-                            chip,
-                            st.picker_ui.current_height,
-                            dark,
-                        );
-                    }
+            let dark = detect_dark_mode(mtm);
+            st.ui
+                .show(mtm, rect, &text, accept_key, idx, len, inline_x, false);
+            if st.user_config.stacked_picker && full_list.len() > 1 {
+                st.picker_ui
+                    .show(mtm, rect, &full_list, idx, inline_x.is_some(), dark);
+                if let Some((chip_rect, ref chip)) = st.active_action {
+                    st.action_chip_ui.show(
+                        mtm,
+                        chip_rect,
+                        chip,
+                        st.picker_ui.current_height,
+                        dark,
+                    );
                 }
             }
             daemon_log(&format!("cycled [{}/{}]: {:?}", idx + 1, len, text));
             stat_cycled = !is_test;
-            swallow = true;
             return;
         }
 
@@ -2672,7 +3243,6 @@ extern "C" fn event_tap_callback(
                     Some(Instant::now() + Duration::from_millis(TYPING_RECHECK_WINDOW_MS));
                 recheck_delay = Some(0.055);
                 to_insert_word = Some((pid, chunk));
-                swallow = true;
                 return;
             }
         }
@@ -2684,14 +3254,12 @@ extern "C" fn event_tap_callback(
         if st.user_config.accept_and_send && keycode == KEYCODE_TAB && option_only {
             if let Some(payload) = accept_active_at_index(st, sel_idx, true) {
                 to_insert = Some(payload);
-                swallow = true;
             }
         } else if accept_key.matches_keycode(keycode) && !has_mods {
             // Plain Tab (insert-only): do NOT permanently dismiss, so deleting the inserted text
             // back to empty brings the ghost prompt right back (matching Codex behavior).
             if let Some(payload) = accept_active_at_index(st, sel_idx, false) {
                 to_insert = Some(payload);
-                swallow = true;
             }
         } else if keycode == KEYCODE_ESCAPE && !has_mods {
             let key = active.key.clone();
@@ -2714,10 +3282,8 @@ extern "C" fn event_tap_callback(
             st.ui.hide();
             st.picker_ui.hide();
             if let Some((chip_rect, ref chip)) = st.active_action {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    st.action_chip_ui
-                        .show(mtm, chip_rect, chip, 0.0, detect_dark_mode(mtm));
-                }
+                st.action_chip_ui
+                    .show(mtm, chip_rect, chip, 0.0, detect_dark_mode(mtm));
             }
             stat_dismissed = !is_test;
         } else if inline_mode && (keycode == KEYCODE_RETURN || keycode == KEYCODE_KP_ENTER) && !has_mods {
@@ -2757,29 +3323,31 @@ extern "C" fn event_tap_callback(
                 recheck_delay = Some(0.045);
             }
         }
+        };
+
+        handle(st);
+        publish_tap_snapshot(st);
     });
 
     if open_prefs_now {
-        if let Some(mtm) = MainThreadMarker::new() {
-            prefs::show_preferences(mtm, detect_dark_mode(mtm));
-        }
+        prefs::show_preferences(mtm, detect_dark_mode(mtm));
     }
     if let Some((msg, kind)) = dock_toast {
-        if let Some(mtm) = MainThreadMarker::new() {
-            let dark = detect_dark_mode(mtm);
-            STATE.with(|cell| {
-                if let Some(ref mut st) = *cell.borrow_mut() {
-                    st.toast_ui.show(mtm, &msg, kind, dark);
-                }
-            });
-        }
+        let dark = detect_dark_mode(mtm);
+        STATE.with(|cell| {
+            if let Some(ref mut st) = *cell.borrow_mut() {
+                st.toast_ui.show(mtm, &msg, kind, dark);
+            }
+        });
     }
     if let Some((item, mode)) = dock_exec {
         dock::execute_dock_action(item, mode);
     }
     if let Some(path) = to_open_action {
-        let ok = dock::open_action_path(&path);
-        daemon_log(&format!("Direct action open (ok={}): {:?}", ok, path));
+        std::thread::spawn(move || {
+            let ok = dock::open_action_path(&path);
+            daemon_log(&format!("Direct action open (ok={}): {:?}", ok, path));
+        });
     }
     if stat_cycled {
         std::thread::spawn(stats::record_cycled);
@@ -2796,69 +3364,20 @@ extern "C" fn event_tap_callback(
     }
 
     if let Some((pid, chunk)) = to_insert_word {
-        if let Some(composer) = ax::inspect_composer(pid) {
-            if ax::insert_into_composer(&composer, &chunk) {
-                daemon_log(&format!("Word accepted: {:?}", chunk));
-                std::thread::spawn(move || stats::record_word_accepted(&chunk));
-            }
-        }
+        let _ = std::thread::Builder::new()
+            .name("agy-ghost-word-insert".to_string())
+            .spawn(move || {
+                if let Some(composer) = ax::inspect_composer(pid) {
+                    if ax::insert_into_composer(&composer, &chunk) {
+                        daemon_log(&format!("Word accepted: {:?}", chunk));
+                        stats::record_word_accepted(&chunk);
+                    }
+                }
+            });
     }
 
     if let Some(p) = to_insert {
-        if p.and_send {
-            // Run Option+Tab accept-and-send off the CGEventTap thread so waiting for physical
-            // Option release never stalls the tap.
-            std::thread::spawn(move || {
-                if let Some(composer) = ax::inspect_composer(p.pid) {
-                    let ok = ax::insert_and_submit(&composer, &p.insert_text);
-                    daemon_log(&format!(
-                        "Accepted (inserted={}, sent={}): {:?}",
-                        ok, ok, p.insert_text
-                    ));
-                    if ok && p.first_accept {
-                        stats::record_accepted(&p.full_text, true);
-                        if !p.conv_id.is_empty() && p.conv_id != "test" {
-                            learning::record_accepted_offer(
-                                &p.conv_id,
-                                &p.full_text,
-                                p.project_key.as_deref(),
-                            );
-                        }
-                    }
-                } else {
-                    daemon_log("Accepted but composer not found");
-                }
-            });
-        } else if let Some(composer) = ax::inspect_composer(p.pid) {
-            let ok = ax::insert_into_composer(&composer, &p.insert_text);
-            daemon_log(&format!(
-                "Accepted (inserted={}, sent=false): {:?}",
-                ok, p.insert_text
-            ));
-            if ok && p.first_accept {
-                let recorded = p.full_text;
-                let conv_id = p.conv_id;
-                let project_key = p.project_key;
-                std::thread::spawn(move || {
-                    stats::record_accepted(&recorded, false);
-                    if !conv_id.is_empty() && conv_id != "test" {
-                        learning::record_accepted_offer(
-                            &conv_id,
-                            &recorded,
-                            project_key.as_deref(),
-                        );
-                    }
-                });
-            }
-        } else {
-            daemon_log("Accepted but composer not found");
-        }
-    }
-
-    if swallow {
-        ptr::null_mut()
-    } else {
-        event
+        spawn_accept_insertion(p);
     }
 }
 
@@ -2966,6 +3485,24 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         let Some(ref mut st) = *borrow else {
             return;
         };
+        refresh_overlay_inner(mtm, st, &mut newly_shown, &mut refresh_prefs);
+        publish_tap_snapshot(st);
+    });
+
+    if newly_shown {
+        std::thread::spawn(stats::record_shown);
+    }
+    if refresh_prefs {
+        prefs::refresh_if_open(mtm);
+    }
+}
+
+fn refresh_overlay_inner(
+    mtm: MainThreadMarker,
+    st: &mut DaemonState,
+    newly_shown: &mut bool,
+    refresh_prefs: &mut bool,
+) {
         st.pending_timer = None;
 
         // Reload state.json if mtime changed
@@ -3042,7 +3579,7 @@ fn refresh_overlay(mtm: MainThreadMarker) {
             st.user_config = load_config();
             st.config_mtime = cfg_mtime;
             sync_menubar(mtm, st);
-            refresh_prefs = true;
+            *refresh_prefs = true;
         }
 
         // Reload recent_accepted from stats.json only when mtime changed (zero idle I/O)
@@ -3051,7 +3588,7 @@ fn refresh_overlay(mtm: MainThreadMarker) {
         if st.stats_mtime != stats_mtime {
             st.recent_accepted = stats::recent_accepted_prompts();
             st.stats_mtime = stats_mtime;
-            refresh_prefs = true;
+            *refresh_prefs = true;
         }
 
         // Reload cached update availability when update_check.json changes (via kqueue)
@@ -3346,7 +3883,7 @@ fn refresh_overlay(mtm: MainThreadMarker) {
                     st.shown_batches.clear();
                     st.shown_batches.insert(key.clone());
                 }
-                newly_shown = true;
+                *newly_shown = true;
             }
 
             let text = suggestions[selected_idx].clone();
@@ -3395,14 +3932,6 @@ fn refresh_overlay(mtm: MainThreadMarker) {
             st.action_chip_ui.hide();
             st.active_action = None;
         }
-    });
-
-    if newly_shown {
-        std::thread::spawn(stats::record_shown);
-    }
-    if refresh_prefs {
-        prefs::refresh_if_open(mtm);
-    }
 }
 
 /// Zero-CPU kernel kqueue watcher for state.json and config.json directory mutations.
@@ -3515,17 +4044,17 @@ define_class!(
                         if !any_running {
                             st.ax_observer = None;
                         }
+                        publish_tap_snapshot(st);
                     }
                 });
             } else {
                 STATE.with(|cell| {
                     if let Some(ref mut st) = *cell.borrow_mut() {
                         st.ax_rearm_attempts = 0;
-                        if !st.tap_port.is_null() {
-                            unsafe { CGEventTapEnable(st.tap_port, true) };
-                        }
+                        publish_tap_snapshot(st);
                     }
                 });
+                reenable_event_tap_now(false);
                 schedule_refresh(0.06);
             }
         }
@@ -3534,16 +4063,15 @@ define_class!(
         fn on_wake(&self, _notif: &NSNotification) {
             STATE.with(|cell| {
                 if let Some(ref mut st) = *cell.borrow_mut() {
-                    if !st.tap_port.is_null() {
-                        unsafe { CGEventTapEnable(st.tap_port, true) };
-                    }
                     // Force fresh AXObserver + AXManualAccessibility after macOS sleep/wake
                     st.ax_observer = None;
                     st.ax_rearm_attempts = 0;
                     st.hide_all_composer_overlays();
                     st.dock_ui.hide();
+                    publish_tap_snapshot(st);
                 }
             });
+            reenable_event_tap_now(true);
             daemon_log("wake detected; re-enabled event tap, reset AXObserver, scheduling worker pre-warm");
             crate::worker::request_wake_recycle();
             std::thread::spawn(|| {
@@ -3579,27 +4107,12 @@ define_class!(
             let payload = STATE.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 let st = borrow.as_mut()?;
-                accept_active_at_index(st, tag as usize, false)
+                let p = accept_active_at_index(st, tag as usize, false);
+                publish_tap_snapshot(st);
+                p
             });
             if let Some(p) = payload {
-                if let Some(composer) = ax::inspect_composer(p.pid) {
-                    if ax::insert_into_composer(&composer, &p.insert_text) && p.first_accept {
-                        let full_text = p.full_text;
-                        let and_send = p.and_send;
-                        let conv_id = p.conv_id;
-                        let project_key = p.project_key;
-                        std::thread::spawn(move || {
-                            stats::record_accepted(&full_text, and_send);
-                            if !conv_id.is_empty() && conv_id != "test" {
-                                learning::record_accepted_offer(
-                                    &conv_id,
-                                    &full_text,
-                                    project_key.as_deref(),
-                                );
-                            }
-                        });
-                    }
-                }
+                spawn_accept_insertion(p);
             }
         }
 
@@ -3611,8 +4124,10 @@ define_class!(
                     .and_then(|st| st.active_action.as_ref().map(|(_, c)| c.path.clone()))
             });
             if let Some(p) = path {
-                let ok = dock::open_action_path(&p);
-                daemon_log(&format!("Direct action chip clicked (ok={}): {:?}", ok, p));
+                std::thread::spawn(move || {
+                    let ok = dock::open_action_path(&p);
+                    daemon_log(&format!("Direct action chip clicked (ok={}): {:?}", ok, p));
+                });
             }
         }
 
@@ -3777,7 +4292,60 @@ impl EventTarget {
     }
 }
 
+/// Runs the global keyboard `CGEventTap` on its own dedicated `CFRunLoop` thread so
+/// main-thread AppKit rendering or Accessibility IPC can never stall system-wide key delivery.
+fn start_event_tap_thread() -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    std::thread::Builder::new()
+        .name("agy-ghost-event-tap".to_string())
+        .spawn(move || {
+            let mask: u64 = 1u64 << K_CG_EVENT_KEY_DOWN;
+            let tap = unsafe {
+                CGEventTapCreate(
+                    K_CG_SESSION_EVENT_TAP,
+                    K_CG_HEAD_INSERT_EVENT_TAP,
+                    K_CG_EVENT_TAP_OPTION_DEFAULT,
+                    mask,
+                    event_tap_callback,
+                    ptr::null_mut(),
+                )
+            };
+            if tap.is_null() {
+                let _ = tx.send(Err(
+                    "CGEventTapCreate returned null (check Accessibility / Input Monitoring)"
+                        .to_string(),
+                ));
+                return;
+            }
+            let rl = unsafe { CFRunLoopGetCurrent() };
+            let src = unsafe { CFMachPortCreateRunLoopSource(ptr::null(), tap, 0) };
+            if src.is_null() {
+                unsafe { CFRelease(tap as *const c_void) };
+                let _ = tx.send(Err(
+                    "CFMachPortCreateRunLoopSource returned null".to_string(),
+                ));
+                return;
+            }
+            TAP_PORT_PTR.store(tap as usize, Ordering::Release);
+            unsafe {
+                CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
+                CGEventTapEnable(tap, true);
+                CFRelease(src as *const c_void);
+            }
+            let _ = tx.send(Ok(()));
+            unsafe {
+                CFRunLoopRun();
+            }
+        })
+        .map_err(|e| format!("failed to spawn event tap thread: {}", e))?;
+
+    rx.recv()
+        .unwrap_or_else(|_| Err("event tap thread exited before reporting status".to_string()))
+}
+
 pub fn run_daemon() {
+    ax::ensure_global_ax_timeout();
+
     if !ax::prompt_accessibility_if_untrusted() {
         daemon_log(
             "Waiting for macOS Accessibility permission (AXIsProcessTrusted=false, prompted user)...",
@@ -3794,32 +4362,7 @@ pub fn run_daemon() {
 
     let ui = OverlayUI::new(mtm);
 
-    let mask: u64 = 1u64 << K_CG_EVENT_KEY_DOWN;
-    let tap = unsafe {
-        CGEventTapCreate(
-            K_CG_SESSION_EVENT_TAP,
-            K_CG_HEAD_INSERT_EVENT_TAP,
-            K_CG_EVENT_TAP_OPTION_DEFAULT,
-            mask,
-            event_tap_callback,
-            ptr::null_mut(),
-        )
-    };
-    if tap.is_null() {
-        eprintln!(
-            "agy-ghost-prompt: failed to create CGEventTap (check Accessibility / Input Monitoring); exiting so launchd can retry."
-        );
-        daemon_log("ERROR: CGEventTapCreate returned null; exiting for launchd respawn");
-        std::process::exit(1);
-    }
-
     let main_rl = unsafe { CFRunLoopGetCurrent() };
-    unsafe {
-        let src = CFMachPortCreateRunLoopSource(ptr::null(), tap, 0);
-        CFRunLoopAddSource(main_rl, src, kCFRunLoopCommonModes);
-        CGEventTapEnable(tap, true);
-        CFRelease(src);
-    }
 
     // Create CFRunLoopSource (v0) so the kernel kqueue thread wakes the main thread with 0% CPU
     let mut ctx = CFRunLoopSourceContext {
@@ -3838,8 +4381,28 @@ pub fn run_daemon() {
     unsafe {
         CFRunLoopAddSource(main_rl, wakeup_src, kCFRunLoopCommonModes);
     }
+
+    // Create dedicated CFRunLoopSource (v0) so the event-tap thread delivers key/UI actions asynchronously
+    let mut tap_cmd_ctx = CFRunLoopSourceContext {
+        version: 0,
+        info: ptr::null_mut(),
+        retain: None,
+        release: None,
+        copy_description: None,
+        equal: None,
+        hash: None,
+        schedule: None,
+        cancel: None,
+        perform: Some(tap_command_wakeup_perform),
+    };
+    let tap_cmd_src = unsafe { CFRunLoopSourceCreate(ptr::null(), 0, &mut tap_cmd_ctx) };
+    unsafe {
+        CFRunLoopAddSource(main_rl, tap_cmd_src, kCFRunLoopCommonModes);
+    }
+
     MAIN_RL_PTR.store(main_rl as usize, Ordering::Release);
     WAKEUP_SRC_PTR.store(wakeup_src as usize, Ordering::Release);
+    TAP_CMD_SRC_PTR.store(tap_cmd_src as usize, Ordering::Release);
 
     let target = EventTarget::new(mtm);
     let nc = NSWorkspace::sharedWorkspace().notificationCenter();
@@ -3950,12 +4513,23 @@ pub fn run_daemon() {
             accepted_batches: HashSet::new(),
             active: None,
             active_action: None,
-            tap_port: tap,
             event_target: target,
             pending_timer: None,
             _update_timer: Some(update_timer),
         });
+        if let Some(ref st) = *cell.borrow() {
+            publish_tap_snapshot(st);
+        }
     });
+
+    if let Err(err) = start_event_tap_thread() {
+        eprintln!(
+            "agy-ghost-prompt: failed to create CGEventTap ({}); exiting so launchd can retry.",
+            err
+        );
+        daemon_log(&format!("ERROR: {}; exiting for launchd respawn", err));
+        std::process::exit(1);
+    }
 
     start_kqueue_watcher(main_rl, wakeup_src);
     crate::worker::start_worker_thread();
@@ -3967,7 +4541,7 @@ pub fn run_daemon() {
     });
 
     daemon_log(&format!(
-        "daemon started v{} [event-driven AXObserver+kqueue] (pid={}, dark_mode={})",
+        "daemon started v{} [event-driven AXObserver+kqueue, dedicated event-tap thread] (pid={}, dark_mode={})",
         env!("CARGO_PKG_VERSION"),
         std::process::id(),
         STATE.with(|c| c.borrow().as_ref().map(|s| s.ui.dark_mode).unwrap_or(false))
@@ -4238,5 +4812,201 @@ mod tests {
             .collect();
         assert_eq!(mapped, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
         assert!(digit_index_from_keycode(99).is_none());
+    }
+
+    #[test]
+    fn tap_decision_fast_path_ignores_global_shortcuts_outside_antigravity() {
+        let mut snap = TapSnapshot::default_const();
+        snap.ghost_dock_enabled = true;
+        snap.inline_completion_enabled = true;
+
+        // Global shortcuts & typing outside Antigravity must never wake main thread or swallow
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_W, K_CG_EVENT_FLAG_MASK_COMMAND, false),
+            TapDecision::PassThroughIgnore
+        );
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_TAB, 0, false),
+            TapDecision::PassThroughIgnore
+        );
+        assert_eq!(
+            decide_tap_event(&mut snap, 0, 0, false),
+            TapDecision::PassThroughIgnore
+        );
+
+        // Option+Shift+G global Ghost Dock hotkey works from any app
+        let opt_shift = K_CG_EVENT_FLAG_MASK_ALTERNATE | K_CG_EVENT_FLAG_MASK_SHIFT;
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_G, opt_shift, false),
+            TapDecision::SwallowToggleDock
+        );
+        assert!(snap.dock_visible);
+
+        // Pressing Option+Shift+G again toggles closed
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_G, opt_shift, false),
+            TapDecision::SwallowToggleDock
+        );
+        assert!(!snap.dock_visible);
+    }
+
+    #[test]
+    fn tap_decision_overlay_accept_optimistically_prevents_double_fire() {
+        let mut snap = TapSnapshot::default_const();
+        snap.antigravity_active = true;
+        snap.ui_visible = true;
+        snap.active_present = true;
+        snap.active_suggestions_len = 3;
+        snap.active_has_next_word = true;
+        snap.accept_and_send_enabled = true;
+        snap.picker_visible = true;
+
+        // Cmd+W passes through untouched even with overlay visible
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_W, K_CG_EVENT_FLAG_MASK_COMMAND, false),
+            TapDecision::PassThroughIgnore
+        );
+        assert!(snap.ui_visible);
+
+        // Shift+Tab cycles suggestions without clearing overlay
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_TAB, K_CG_EVENT_FLAG_MASK_SHIFT, false),
+            TapDecision::SwallowAndForward
+        );
+        assert!(snap.ui_visible);
+
+        // Plain Tab swallows & optimistically clears so immediate repeat doesn't double-swallow
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_TAB, 0, false),
+            TapDecision::SwallowAndForward
+        );
+        assert!(!snap.ui_visible);
+        assert!(!snap.active_present);
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_TAB, 0, false),
+            TapDecision::PassThroughIgnore
+        );
+
+        // Picker digit 2 (keycode 19 -> idx 1) swallows when picker visible; digit 9 (idx 8) does not
+        snap.ui_visible = true;
+        snap.active_present = true;
+        snap.picker_visible = true;
+        snap.active_suggestions_len = 3;
+        assert_eq!(
+            decide_tap_event(&mut snap, 25, 0, false), // '9' -> idx 8 >= 3, normal typing
+            TapDecision::PassThroughForward
+        );
+        snap.ui_visible = true;
+        snap.active_present = true;
+        snap.picker_visible = true;
+        snap.active_suggestions_len = 3;
+        assert_eq!(
+            decide_tap_event(&mut snap, 19, 0, false), // '2' -> idx 1 < 3
+            TapDecision::SwallowAndForward
+        );
+        assert!(!snap.ui_visible);
+    }
+
+    #[test]
+    fn tap_decision_dock_modes_match_editing_searching_and_stay() {
+        let mut snap = TapSnapshot::default_const();
+        snap.dock_visible = true;
+        snap.dock_item_count = 2;
+
+        // Synthetic events during InsertAndStay dispatch are never intercepted
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_RETURN, 0, true),
+            TapDecision::PassThroughIgnore
+        );
+
+        // Option+Shift+Return (InsertAndStay) keeps dock_visible=true
+        let opt_shift = K_CG_EVENT_FLAG_MASK_ALTERNATE | K_CG_EVENT_FLAG_MASK_SHIFT;
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_RETURN, opt_shift, false),
+            TapDecision::SwallowAndForward
+        );
+        assert!(snap.dock_visible);
+
+        // Enter edit mode ('E'): regular typing passes straight to NSTextField
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_E, 0, false),
+            TapDecision::SwallowAndForward
+        );
+        assert!(snap.dock_editing);
+        assert_eq!(
+            decide_tap_event(&mut snap, 0, 0, false), // 'a'
+            TapDecision::PassThroughIgnore
+        );
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_ESCAPE, 0, false),
+            TapDecision::SwallowAndForward
+        );
+        assert!(!snap.dock_editing);
+        assert!(snap.dock_visible);
+
+        // Search mode: first Esc clears query, second closes dock
+        snap.dock_searching = true;
+        snap.dock_has_search_query = true;
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_ESCAPE, 0, false),
+            TapDecision::SwallowAndForward
+        );
+        assert!(snap.dock_visible);
+        assert!(!snap.dock_has_search_query);
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_ESCAPE, 0, false),
+            TapDecision::SwallowAndForward
+        );
+        assert!(!snap.dock_visible);
+
+        // Digit bounds: idx 1 (< 2) swallows and hides; idx 2 (>= 2) passes through
+        snap.dock_visible = true;
+        assert_eq!(
+            decide_tap_event(&mut snap, 20, 0, false), // '3' -> idx 2
+            TapDecision::PassThroughIgnore
+        );
+        assert!(snap.dock_visible);
+        assert_eq!(
+            decide_tap_event(&mut snap, 19, 0, false), // '2' -> idx 1
+            TapDecision::SwallowAndForward
+        );
+        assert!(!snap.dock_visible);
+    }
+
+    #[test]
+    fn tap_timeout_tracker_rate_limits_logs_and_applies_bounded_backoff() {
+        let mut tracker = TapTimeoutTracker::new();
+        let t0 = Instant::now();
+
+        let (a1, l1) = tracker.record(t0, TapDisableReason::Timeout);
+        assert_eq!(a1, TapReenableAction::ReenableNow);
+        assert!(l1.is_some());
+
+        // Second timeout within cooldown: immediate re-enable, log suppressed
+        let (a2, l2) = tracker.record(t0 + Duration::from_secs(1), TapDisableReason::Timeout);
+        assert_eq!(a2, TapReenableAction::ReenableNow);
+        assert!(l2.is_none());
+
+        // Third/fourth/fifth timeouts in 10s window trigger exponential backoff 1s, 2s, 4s
+        let (a3, l3) = tracker.record(t0 + Duration::from_secs(2), TapDisableReason::Timeout);
+        assert_eq!(a3, TapReenableAction::ReenableAfter(Duration::from_secs(1)));
+        assert!(l3.is_none());
+
+        let (a4, _) = tracker.record(t0 + Duration::from_secs(3), TapDisableReason::Timeout);
+        assert_eq!(a4, TapReenableAction::ReenableAfter(Duration::from_secs(2)));
+
+        let (a5, _) = tracker.record(t0 + Duration::from_secs(4), TapDisableReason::Timeout);
+        assert_eq!(a5, TapReenableAction::ReenableAfter(Duration::from_secs(4)));
+
+        // After log cooldown (30s) and window expiry (>10s), burst resets and suppressed count logs
+        let (a_later, l_later) =
+            tracker.record(t0 + Duration::from_secs(35), TapDisableReason::Timeout);
+        assert_eq!(a_later, TapReenableAction::ReenableNow);
+        assert!(l_later.as_deref().unwrap().contains("+4 suppressed"));
+
+        // UserInput always re-enables immediately
+        let (a_user, _) =
+            tracker.record(t0 + Duration::from_secs(36), TapDisableReason::UserInput);
+        assert_eq!(a_user, TapReenableAction::ReenableNow);
     }
 }

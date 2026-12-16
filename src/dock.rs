@@ -1511,6 +1511,16 @@ impl DockUI {
         self.all_items.get(idx).cloned()
     }
 
+    pub fn visible_item_count(&self) -> usize {
+        self.filtered_indices.len()
+    }
+
+    pub fn selected_has_action(&self) -> bool {
+        self.selected_item()
+            .and_then(|i| i.current_action().cloned())
+            .is_some()
+    }
+
     fn expanded_row_height(&self, item: &DockItem) -> f64 {
         let top_part = 32.0; // title + badge + top padding
         let snippet_part = if item.last_assistant_snippet.is_some() {

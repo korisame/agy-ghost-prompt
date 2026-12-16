@@ -34,6 +34,14 @@ const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
 const K_CG_MOD_MASK_ANY: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20); // Shift|Ctrl|Opt|Cmd
 const K_AX_ERROR_SUCCESS: AXError = 0;
 const K_AX_ERROR_NOTIFICATION_ALREADY_REGISTERED: AXError = -25209;
+const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.5;
+const AX_WALK_BUDGET: Duration = Duration::from_millis(900);
+const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
+/// Magic tag placed in `kCGEventSourceUserData` on synthetic keystrokes so our CGEventTap
+/// ignores its own injected Unicode/Return events without stalling or triggering refreshes.
+pub const AGY_SYNTHETIC_EVENT_TAG: i64 = 0x4147_5947_4853_5401;
+
+static GLOBAL_AX_TIMEOUT_INIT: std::sync::Once = std::sync::Once::new();
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -107,7 +115,9 @@ extern "C" {
 extern "C" {
     pub fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> bool;
+    fn AXUIElementCreateSystemWide() -> AXUIElementRef;
     fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_in_seconds: f32) -> AXError;
     fn AXUIElementSetAttributeValue(
         element: AXUIElementRef,
         attribute: CFStringRef,
@@ -170,7 +180,31 @@ extern "C" {
         unicode_string: *const u16,
     );
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
+    fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: CGEventRef);
+}
+
+/// Sets a bounded process-wide Accessibility IPC messaging timeout (default macOS timeout is 6s)
+/// so an unresponsive Electron/Chromium renderer can never stall AX queries for seconds per call.
+pub fn ensure_global_ax_timeout() {
+    GLOBAL_AX_TIMEOUT_INIT.call_once(|| unsafe {
+        let sys = AXUIElementCreateSystemWide();
+        if !sys.is_null() {
+            let _ = AXUIElementSetMessagingTimeout(sys, AX_MESSAGING_TIMEOUT_SECS);
+            CFRelease(sys);
+        }
+    });
+}
+
+fn create_app_element(pid: i32) -> AXUIElementRef {
+    ensure_global_ax_timeout();
+    let app = unsafe { AXUIElementCreateApplication(pid) };
+    if !app.is_null() {
+        unsafe {
+            let _ = AXUIElementSetMessagingTimeout(app, AX_MESSAGING_TIMEOUT_SECS);
+        }
+    }
+    app
 }
 
 pub struct OwnedAX(AXUIElementRef);
@@ -473,8 +507,9 @@ fn find_antigravity_web_area(
     el: AXUIElementRef,
     depth: usize,
     visited: &mut usize,
+    deadline: Instant,
 ) -> Option<OwnedAX> {
-    if depth > 20 || *visited > 600 {
+    if depth > 20 || *visited > 600 || Instant::now() >= deadline {
         return None;
     }
     *visited += 1;
@@ -490,10 +525,13 @@ fn find_antigravity_web_area(
     if let Some(ch) = get_attr(el, "AXChildren") {
         let n = unsafe { CFArrayGetCount(ch) }.min(50);
         for i in (0..n).rev() {
+            if Instant::now() >= deadline {
+                break;
+            }
             let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
             if !c.is_null() {
                 unsafe { CFRetain(c) };
-                let found = find_antigravity_web_area(c, depth + 1, visited);
+                let found = find_antigravity_web_area(c, depth + 1, visited, deadline);
                 unsafe { CFRelease(c) };
                 if found.is_some() {
                     unsafe { CFRelease(ch) };
@@ -719,15 +757,16 @@ fn try_press_in_window_sidebar(
 }
 
 pub fn toggle_sidebar(pid: i32) -> bool {
-    let app = unsafe { AXUIElementCreateApplication(pid) };
+    let app = create_app_element(pid);
     if app.is_null() {
         return false;
     }
     let wins = collect_app_windows(app);
     let mut ok = false;
+    let deadline = Instant::now() + AX_WALK_BUDGET;
     for w in &wins {
         let mut wv = 0usize;
-        let main_web = find_antigravity_web_area(w.as_ptr(), 0, &mut wv);
+        let main_web = find_antigravity_web_area(w.as_ptr(), 0, &mut wv, deadline);
         let root = main_web.as_ref().map(|m| m.as_ptr()).unwrap_or(w.as_ptr());
         let mut bv = 0usize;
         if let Some(btn) = find_toggle_sidebar_button(root, true, 0, &mut bv) {
@@ -762,7 +801,7 @@ pub fn switch_to_chat_by_title_detailed(pid: i32, target_title: &str) -> SwitchR
         };
     }
     let _ = enable_manual_accessibility(pid);
-    let app = unsafe { AXUIElementCreateApplication(pid) };
+    let app = create_app_element(pid);
     if app.is_null() {
         return SwitchResult {
             switched: false,
@@ -788,7 +827,8 @@ pub fn switch_to_chat_by_title_detailed(pid: i32, target_title: &str) -> SwitchR
     // 1. Check if any Antigravity window already has this conversation open
     for w in &wins {
         let mut wv = 0usize;
-        let main_web = find_antigravity_web_area(w.as_ptr(), 0, &mut wv);
+        let main_web =
+            find_antigravity_web_area(w.as_ptr(), 0, &mut wv, Instant::now() + AX_WALK_BUDGET);
         if let Some(raw_title) = window_best_title(w.as_ptr(), main_web.as_ref()) {
             if titles_match_window(&target_norm, &raw_title) {
                 let k_main = cfstr("AXMain");
@@ -817,7 +857,8 @@ pub fn switch_to_chat_by_title_detailed(pid: i32, target_title: &str) -> SwitchR
     let mut saw_main_web = false;
     for w in &wins {
         let mut wv = 0usize;
-        let main_web = find_antigravity_web_area(w.as_ptr(), 0, &mut wv);
+        let main_web =
+            find_antigravity_web_area(w.as_ptr(), 0, &mut wv, Instant::now() + AX_WALK_BUDGET);
         if main_web.is_some() {
             saw_main_web = true;
         }
@@ -868,7 +909,8 @@ pub fn switch_to_chat_by_title_detailed(pid: i32, target_title: &str) -> SwitchR
     if total_navs == 0 {
         for w in &wins {
             let mut wv = 0usize;
-            let main_web = find_antigravity_web_area(w.as_ptr(), 0, &mut wv);
+            let main_web =
+                find_antigravity_web_area(w.as_ptr(), 0, &mut wv, Instant::now() + AX_WALK_BUDGET);
             let win_rect = get_rect(w.as_ptr());
             let root = main_web.as_ref().map(|m| m.as_ptr()).unwrap_or(w.as_ptr());
             let mut bv = 0usize;
@@ -979,7 +1021,7 @@ pub fn attach_ax_observer(pid: i32, callback: AXObserverCallback) -> Option<Owne
         return None;
     }
 
-    let app_el = unsafe { AXUIElementCreateApplication(pid) };
+    let app_el = create_app_element(pid);
     if app_el.is_null() {
         unsafe { CFRelease(observer as CFTypeRef) };
         return None;
@@ -1044,7 +1086,7 @@ pub fn attach_ax_observer(pid: i32, callback: AXObserverCallback) -> Option<Owne
 }
 
 pub fn enable_manual_accessibility(pid: i32) -> bool {
-    let app = unsafe { AXUIElementCreateApplication(pid) };
+    let app = create_app_element(pid);
     if app.is_null() {
         return false;
     }
@@ -1060,7 +1102,7 @@ pub fn enable_manual_accessibility(pid: i32) -> bool {
 
 pub fn get_active_window_title() -> Option<String> {
     let pid = frontmost_antigravity_pid().or_else(any_antigravity_pid)?;
-    let app = unsafe { AXUIElementCreateApplication(pid) };
+    let app = create_app_element(pid);
     if app.is_null() {
         return None;
     }
@@ -1070,9 +1112,10 @@ pub fn get_active_window_title() -> Option<String> {
         CFRelease(k);
     }
 
+    let deadline = Instant::now() + AX_WALK_BUDGET;
     let title = if let Some(win) = get_attr(app, "AXFocusedWindow") {
         let mut wv = 0usize;
-        let main_web = find_antigravity_web_area(win, 0, &mut wv);
+        let main_web = find_antigravity_web_area(win, 0, &mut wv, deadline);
         let t = window_best_title(win, main_web.as_ref());
         unsafe { CFRelease(win) };
         t
@@ -1080,7 +1123,7 @@ pub fn get_active_window_title() -> Option<String> {
         let t = if unsafe { CFArrayGetCount(wins) } > 0 {
             let w = unsafe { CFArrayGetValueAtIndex(wins, 0) };
             let mut wv = 0usize;
-            let main_web = find_antigravity_web_area(w, 0, &mut wv);
+            let main_web = find_antigravity_web_area(w, 0, &mut wv, deadline);
             window_best_title(w, main_web.as_ref())
         } else {
             None
@@ -1095,8 +1138,13 @@ pub fn get_active_window_title() -> Option<String> {
     title
 }
 
-fn find_message_input(el: AXUIElementRef, depth: usize, visited: &mut usize) -> Option<OwnedAX> {
-    if depth > 50 || *visited > 2500 {
+fn find_message_input(
+    el: AXUIElementRef,
+    depth: usize,
+    visited: &mut usize,
+    deadline: Instant,
+) -> Option<OwnedAX> {
+    if depth > 50 || *visited > 2500 || Instant::now() >= deadline {
         return None;
     }
     *visited += 1;
@@ -1121,10 +1169,13 @@ fn find_message_input(el: AXUIElementRef, depth: usize, visited: &mut usize) -> 
     if let Some(ch) = get_attr(el, "AXChildren") {
         let n = unsafe { CFArrayGetCount(ch) };
         for i in (0..n).rev() {
+            if Instant::now() >= deadline {
+                break;
+            }
             let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
             if !c.is_null() {
                 unsafe { CFRetain(c) };
-                let found = find_message_input(c, depth + 1, visited);
+                let found = find_message_input(c, depth + 1, visited, deadline);
                 unsafe { CFRelease(c) };
                 if found.is_some() {
                     unsafe { CFRelease(ch) };
@@ -1421,7 +1472,7 @@ pub fn live_composer_text(composer_el: AXUIElementRef) -> String {
 }
 
 pub fn inspect_composer(pid: i32) -> Option<ComposerInfo> {
-    let app = unsafe { AXUIElementCreateApplication(pid) };
+    let app = create_app_element(pid);
     if app.is_null() {
         return None;
     }
@@ -1444,8 +1495,9 @@ pub fn inspect_composer(pid: i32) -> Option<ComposerInfo> {
         return None;
     };
 
+    let deadline = Instant::now() + AX_WALK_BUDGET;
     let mut wv = 0usize;
-    let main_web = find_antigravity_web_area(win, 0, &mut wv);
+    let main_web = find_antigravity_web_area(win, 0, &mut wv, deadline);
     let window_title = window_best_title(win, main_web.as_ref()).unwrap_or_default();
     let win_rect = get_rect(win);
 
@@ -1469,11 +1521,11 @@ pub fn inspect_composer(pid: i32) -> Option<ComposerInfo> {
     if composer_el.is_none() {
         if let Some(ref mw) = main_web {
             let mut visited = 0;
-            composer_el = find_message_input(mw.as_ptr(), 0, &mut visited);
+            composer_el = find_message_input(mw.as_ptr(), 0, &mut visited, deadline);
         }
         if composer_el.is_none() {
             let mut visited = 0;
-            composer_el = find_message_input(win, 0, &mut visited);
+            composer_el = find_message_input(win, 0, &mut visited, deadline);
         }
     }
 
@@ -1550,6 +1602,7 @@ fn post_unicode_chunks(text: &str) -> bool {
                 return false;
             }
             CGEventSetFlags(down, 0);
+            CGEventSetIntegerValueField(down, K_CG_EVENT_SOURCE_USER_DATA, AGY_SYNTHETIC_EVENT_TAG);
             CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
             CGEventPost(K_CG_HID_EVENT_TAP, down);
             CFRelease(down);
@@ -1557,6 +1610,7 @@ fn post_unicode_chunks(text: &str) -> bool {
             let up = CGEventCreateKeyboardEvent(src, 0, false);
             if !up.is_null() {
                 CGEventSetFlags(up, 0);
+                CGEventSetIntegerValueField(up, K_CG_EVENT_SOURCE_USER_DATA, AGY_SYNTHETIC_EVENT_TAG);
                 CGEventPost(K_CG_HID_EVENT_TAP, up);
                 CFRelease(up);
             }
@@ -1659,12 +1713,14 @@ fn post_return_key() -> bool {
             false
         } else {
             CGEventSetFlags(down, 0);
+            CGEventSetIntegerValueField(down, K_CG_EVENT_SOURCE_USER_DATA, AGY_SYNTHETIC_EVENT_TAG);
             CGEventPost(K_CG_HID_EVENT_TAP, down);
             CFRelease(down);
 
             let up = CGEventCreateKeyboardEvent(src, KEYCODE_RETURN, false);
             if !up.is_null() {
                 CGEventSetFlags(up, 0);
+                CGEventSetIntegerValueField(up, K_CG_EVENT_SOURCE_USER_DATA, AGY_SYNTHETIC_EVENT_TAG);
                 CGEventPost(K_CG_HID_EVENT_TAP, up);
                 CFRelease(up);
             }
