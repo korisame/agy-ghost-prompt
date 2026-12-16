@@ -2,6 +2,15 @@
 
 All notable changes to `agy-ghost-prompt` are documented here.
 
+## [v0.6.1] - 2026-12-16
+
+### Bug Fixes & Responsiveness
+- **Dedicated `QOS_CLASS_USER_INTERACTIVE` `CGEventTap` thread**: isolated the global `keyDown` event tap onto its own run-loop thread (`ProcessType=Interactive` LaunchAgent + `NSActivityLatencyCritical` opt-out from App Nap), keeping the tap callback free of AX IPC, `sleep`, and `CGEventPost` so system-wide keyboard shortcuts never stall (`~0.13 ms` latency).
+- **Strict Accessibility timeouts and walk budgets (`src/ax.rs`)**: added `AXUIElementSetMessagingTimeout` on all `AXUIElementCreateApplication` handles and unified wall-clock walk budgets across composer, sidebar, and chat-switching traversals.
+- **Safe serialized async insertions**: moved all `Tab`, `Option+Tab`, `Option+Right`, and picker-click composer insertions onto serialized background threads with frontmost-window and `other_input_focused` checks plus rate-limited tap-timeout recovery logging.
+- **Ghost Dock & inline picker tap state-machine fixes**: fixed empty-query search `Esc` handling, empty-Dock `Return`/`Tab` handling, search query reset on reopen, optimistic stacked picker state tracking, and `Option+Tab` clearing active actions.
+- **WAL-friendly SQLite open order (`src/hook.rs`)**: opens Antigravity's `conversation_summaries.db` with `SQLITE_OPEN_READWRITE` + `PRAGMA query_only = ON` first (falling back to read-only), eliminating `libsqlite3` `-wal` OSLog error spam.
+
 ## [v0.6.0] - 2026-12-07
 
 ### Highlights: Ghost Dock 2.0 (Liquid Glass Multi-Agent Triage)
