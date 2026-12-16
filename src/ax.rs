@@ -36,6 +36,7 @@ const K_AX_ERROR_SUCCESS: AXError = 0;
 const K_AX_ERROR_NOTIFICATION_ALREADY_REGISTERED: AXError = -25209;
 const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.5;
 const AX_WALK_BUDGET: Duration = Duration::from_millis(900);
+const AX_SWITCH_BUDGET: Duration = Duration::from_millis(1800);
 const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 /// Magic tag placed in `kCGEventSourceUserData` on synthetic keystrokes so our CGEventTap
 /// ignores its own injected Unicode/Return events without stalling or triggering refreshes.
@@ -583,10 +584,11 @@ fn collect_sidebar_navs(
     is_root: bool,
     depth: usize,
     visited: &mut usize,
+    deadline: Instant,
     preferred: &mut Vec<OwnedAX>,
     fallback: &mut Vec<OwnedAX>,
 ) {
-    if depth > 36 || *visited > 6000 {
+    if depth > 36 || *visited > 6000 || Instant::now() >= deadline {
         return;
     }
     *visited += 1;
@@ -611,10 +613,13 @@ fn collect_sidebar_navs(
     if let Some(ch) = get_attr(el, "AXChildren") {
         let n = unsafe { CFArrayGetCount(ch) }.min(120);
         for i in 0..n {
+            if Instant::now() >= deadline {
+                break;
+            }
             let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
             if !c.is_null() {
                 unsafe { CFRetain(c) };
-                collect_sidebar_navs(c, false, depth + 1, visited, preferred, fallback);
+                collect_sidebar_navs(c, false, depth + 1, visited, deadline, preferred, fallback);
                 unsafe { CFRelease(c) };
                 if !preferred.is_empty() {
                     unsafe { CFRelease(ch) };
@@ -631,8 +636,9 @@ fn find_toggle_sidebar_button(
     is_root: bool,
     depth: usize,
     visited: &mut usize,
+    deadline: Instant,
 ) -> Option<OwnedAX> {
-    if depth > 28 || *visited > 2000 {
+    if depth > 28 || *visited > 2000 || Instant::now() >= deadline {
         return None;
     }
     *visited += 1;
@@ -653,10 +659,13 @@ fn find_toggle_sidebar_button(
     if let Some(ch) = get_attr(el, "AXChildren") {
         let n = unsafe { CFArrayGetCount(ch) }.min(80);
         for i in 0..n {
+            if Instant::now() >= deadline {
+                break;
+            }
             let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
             if !c.is_null() {
                 unsafe { CFRetain(c) };
-                let found = find_toggle_sidebar_button(c, false, depth + 1, visited);
+                let found = find_toggle_sidebar_button(c, false, depth + 1, visited, deadline);
                 unsafe { CFRelease(c) };
                 if found.is_some() {
                     unsafe { CFRelease(ch) };
@@ -682,8 +691,9 @@ fn find_sidebar_chat_link(
     target_norm: &str,
     depth: usize,
     visited: &mut usize,
+    deadline: Instant,
 ) -> Option<OwnedAX> {
-    if depth > 20 || *visited > 4000 {
+    if depth > 20 || *visited > 4000 || Instant::now() >= deadline {
         return None;
     }
     *visited += 1;
@@ -693,7 +703,8 @@ fn find_sidebar_chat_link(
         let title = get_str_attr(el, "AXTitle").unwrap_or_default();
         let mut cand = if !desc.trim().is_empty() { desc } else { title };
         if cand.trim().is_empty() && role == "AXLink" {
-            collect_static_text(el, 0, &mut cand);
+            let mut tv = 0usize;
+            collect_static_text(el, 0, &mut tv, deadline, &mut cand);
         }
         if !is_ignored_sidebar_button(&cand) && sidebar_title_matches(&cand, target_norm) {
             return Some(OwnedAX::retain(el));
@@ -702,10 +713,13 @@ fn find_sidebar_chat_link(
     if let Some(ch) = get_attr(el, "AXChildren") {
         let n = unsafe { CFArrayGetCount(ch) }.min(300);
         for i in 0..n {
+            if Instant::now() >= deadline {
+                break;
+            }
             let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
             if !c.is_null() {
                 unsafe { CFRetain(c) };
-                let found = find_sidebar_chat_link(c, target_norm, depth + 1, visited);
+                let found = find_sidebar_chat_link(c, target_norm, depth + 1, visited, deadline);
                 unsafe { CFRelease(c) };
                 if found.is_some() {
                     unsafe { CFRelease(ch) };
@@ -738,16 +752,28 @@ fn press_sidebar_link(link: AXUIElementRef) -> (AXError, Option<Rect>) {
 fn try_press_in_window_sidebar(
     root: AXUIElementRef,
     target_norm: &str,
+    deadline: Instant,
 ) -> (Option<AXError>, Option<Rect>, usize, usize) {
     let mut visited = 0usize;
     let mut preferred = Vec::new();
     let mut fallback = Vec::new();
-    collect_sidebar_navs(root, true, 0, &mut visited, &mut preferred, &mut fallback);
+    collect_sidebar_navs(
+        root,
+        true,
+        0,
+        &mut visited,
+        deadline,
+        &mut preferred,
+        &mut fallback,
+    );
     let nav_count = preferred.len() + fallback.len();
     for nav_el in preferred.iter().chain(fallback.iter()) {
+        if Instant::now() >= deadline {
+            break;
+        }
         let mut link_visited = 0usize;
         if let Some(link) =
-            find_sidebar_chat_link(nav_el.as_ptr(), target_norm, 0, &mut link_visited)
+            find_sidebar_chat_link(nav_el.as_ptr(), target_norm, 0, &mut link_visited, deadline)
         {
             let (rc, rect) = press_sidebar_link(link.as_ptr());
             return (Some(rc), rect, nav_count, link_visited);
@@ -765,11 +791,14 @@ pub fn toggle_sidebar(pid: i32) -> bool {
     let mut ok = false;
     let deadline = Instant::now() + AX_WALK_BUDGET;
     for w in &wins {
+        if Instant::now() >= deadline {
+            break;
+        }
         let mut wv = 0usize;
         let main_web = find_antigravity_web_area(w.as_ptr(), 0, &mut wv, deadline);
         let root = main_web.as_ref().map(|m| m.as_ptr()).unwrap_or(w.as_ptr());
         let mut bv = 0usize;
-        if let Some(btn) = find_toggle_sidebar_button(root, true, 0, &mut bv) {
+        if let Some(btn) = find_toggle_sidebar_button(root, true, 0, &mut bv, deadline) {
             let k_press = cfstr("AXPress");
             let rc = unsafe {
                 let e = AXUIElementPerformAction(btn.as_ptr(), k_press);
@@ -824,11 +853,15 @@ pub fn switch_to_chat_by_title_detailed(pid: i32, target_title: &str) -> SwitchR
         };
     }
 
+    let deadline = Instant::now() + AX_SWITCH_BUDGET;
+
     // 1. Check if any Antigravity window already has this conversation open
     for w in &wins {
+        if Instant::now() >= deadline {
+            break;
+        }
         let mut wv = 0usize;
-        let main_web =
-            find_antigravity_web_area(w.as_ptr(), 0, &mut wv, Instant::now() + AX_WALK_BUDGET);
+        let main_web = find_antigravity_web_area(w.as_ptr(), 0, &mut wv, deadline);
         if let Some(raw_title) = window_best_title(w.as_ptr(), main_web.as_ref()) {
             if titles_match_window(&target_norm, &raw_title) {
                 let k_main = cfstr("AXMain");
@@ -856,16 +889,18 @@ pub fn switch_to_chat_by_title_detailed(pid: i32, target_title: &str) -> SwitchR
     let mut last_err: Option<AXError> = None;
     let mut saw_main_web = false;
     for w in &wins {
+        if Instant::now() >= deadline {
+            break;
+        }
         let mut wv = 0usize;
-        let main_web =
-            find_antigravity_web_area(w.as_ptr(), 0, &mut wv, Instant::now() + AX_WALK_BUDGET);
+        let main_web = find_antigravity_web_area(w.as_ptr(), 0, &mut wv, deadline);
         if main_web.is_some() {
             saw_main_web = true;
         }
         let win_rect = get_rect(w.as_ptr());
         let root = main_web.as_ref().map(|m| m.as_ptr()).unwrap_or(w.as_ptr());
         let (rc_opt, link_rect, nav_count, visited) =
-            try_press_in_window_sidebar(root, &target_norm);
+            try_press_in_window_sidebar(root, &target_norm, deadline);
         total_navs += nav_count;
         let safe_rect = link_rect.filter(|r| match win_rect {
             Some(wr) => {
@@ -906,15 +941,17 @@ pub fn switch_to_chat_by_title_detailed(pid: i32, target_title: &str) -> SwitchR
     }
 
     // 3. If no Sidebar landmark was present at all, try expanding a collapsed sidebar once
-    if total_navs == 0 {
+    if total_navs == 0 && Instant::now() < deadline {
         for w in &wins {
+            if Instant::now() >= deadline {
+                break;
+            }
             let mut wv = 0usize;
-            let main_web =
-                find_antigravity_web_area(w.as_ptr(), 0, &mut wv, Instant::now() + AX_WALK_BUDGET);
+            let main_web = find_antigravity_web_area(w.as_ptr(), 0, &mut wv, deadline);
             let win_rect = get_rect(w.as_ptr());
             let root = main_web.as_ref().map(|m| m.as_ptr()).unwrap_or(w.as_ptr());
             let mut bv = 0usize;
-            if let Some(btn) = find_toggle_sidebar_button(root, true, 0, &mut bv) {
+            if let Some(btn) = find_toggle_sidebar_button(root, true, 0, &mut bv, deadline) {
                 let k_press = cfstr("AXPress");
                 let toggled = unsafe {
                     let e = AXUIElementPerformAction(btn.as_ptr(), k_press);
@@ -923,8 +960,9 @@ pub fn switch_to_chat_by_title_detailed(pid: i32, target_title: &str) -> SwitchR
                 };
                 if toggled {
                     std::thread::sleep(Duration::from_millis(180));
+                    let retry_deadline = deadline.max(Instant::now() + Duration::from_millis(600));
                     let (rc_opt, link_rect, nav_count, visited) =
-                        try_press_in_window_sidebar(root, &target_norm);
+                        try_press_in_window_sidebar(root, &target_norm, retry_deadline);
                     let safe_rect = link_rect.filter(|r| match win_rect {
                         Some(wr) => {
                             r.x >= wr.x
@@ -1188,10 +1226,17 @@ fn find_message_input(
     None
 }
 
-fn collect_static_text(el: AXUIElementRef, depth: usize, out: &mut String) {
-    if depth > 6 {
+fn collect_static_text(
+    el: AXUIElementRef,
+    depth: usize,
+    visited: &mut usize,
+    deadline: Instant,
+    out: &mut String,
+) {
+    if depth > 6 || *visited > 200 || Instant::now() >= deadline {
         return;
     }
+    *visited += 1;
     if get_str_attr(el, "AXRole").as_deref() == Some("AXStaticText") {
         if let Some(v) = get_str_attr(el, "AXValue") {
             out.push_str(&v);
@@ -1199,12 +1244,15 @@ fn collect_static_text(el: AXUIElementRef, depth: usize, out: &mut String) {
         return;
     }
     if let Some(ch) = get_attr(el, "AXChildren") {
-        let n = unsafe { CFArrayGetCount(ch) };
+        let n = unsafe { CFArrayGetCount(ch) }.min(80);
         for i in 0..n {
+            if Instant::now() >= deadline {
+                break;
+            }
             let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
             if !c.is_null() {
                 unsafe { CFRetain(c) };
-                collect_static_text(c, depth + 1, out);
+                collect_static_text(c, depth + 1, visited, deadline, out);
                 unsafe { CFRelease(c) };
             }
         }
@@ -1212,21 +1260,28 @@ fn collect_static_text(el: AXUIElementRef, depth: usize, out: &mut String) {
     }
 }
 
-fn has_placeholder_sibling(composer_el: AXUIElementRef) -> bool {
+fn has_placeholder_sibling(composer_el: AXUIElementRef, deadline: Instant) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
     let Some(parent) = get_attr(composer_el, "AXParent") else {
         return false;
     };
     let mut found = false;
     if let Some(ch) = get_attr(parent, "AXChildren") {
-        let n = unsafe { CFArrayGetCount(ch) };
+        let n = unsafe { CFArrayGetCount(ch) }.min(40);
         for i in 0..n {
+            if Instant::now() >= deadline {
+                break;
+            }
             let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
             if c.is_null() {
                 continue;
             }
             if get_str_attr(c, "AXRole").as_deref() == Some("AXGroup") {
                 let mut txt = String::new();
-                collect_static_text(c, 0, &mut txt);
+                let mut visited = 0usize;
+                collect_static_text(c, 0, &mut visited, deadline, &mut txt);
                 if txt.contains("Ask anything") || !txt.trim().is_empty() {
                     found = true;
                     break;
@@ -1239,8 +1294,13 @@ fn has_placeholder_sibling(composer_el: AXUIElementRef) -> bool {
     found
 }
 
-fn subtree_has_cancel_button(el: AXUIElementRef, depth: usize, visited: &mut usize) -> bool {
-    if depth > 10 || *visited > 160 {
+fn subtree_has_cancel_button(
+    el: AXUIElementRef,
+    depth: usize,
+    visited: &mut usize,
+    deadline: Instant,
+) -> bool {
+    if depth > 10 || *visited > 160 || Instant::now() >= deadline {
         return false;
     }
     *visited += 1;
@@ -1252,12 +1312,15 @@ fn subtree_has_cancel_button(el: AXUIElementRef, depth: usize, visited: &mut usi
         }
     }
     if let Some(ch) = get_attr(el, "AXChildren") {
-        let n = unsafe { CFArrayGetCount(ch) };
+        let n = unsafe { CFArrayGetCount(ch) }.min(80);
         for i in 0..n {
+            if Instant::now() >= deadline {
+                break;
+            }
             let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
             if !c.is_null() {
                 unsafe { CFRetain(c) };
-                let hit = subtree_has_cancel_button(c, depth + 1, visited);
+                let hit = subtree_has_cancel_button(c, depth + 1, visited, deadline);
                 unsafe { CFRelease(c) };
                 if hit {
                     unsafe { CFRelease(ch) };
@@ -1270,11 +1333,17 @@ fn subtree_has_cancel_button(el: AXUIElementRef, depth: usize, visited: &mut usi
     false
 }
 
-fn detect_agent_running(composer_el: AXUIElementRef) -> bool {
+fn detect_agent_running(composer_el: AXUIElementRef, deadline: Instant) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
     // Walk up 5 levels from Message input to reach the composer card container (which holds the toolbar)
     let mut cur = composer_el;
     unsafe { CFRetain(cur) };
     for _ in 0..5 {
+        if Instant::now() >= deadline {
+            break;
+        }
         if let Some(parent) = get_attr(cur, "AXParent") {
             unsafe { CFRelease(cur) };
             cur = parent;
@@ -1283,7 +1352,7 @@ fn detect_agent_running(composer_el: AXUIElementRef) -> bool {
         }
     }
     let mut visited = 0;
-    let running = subtree_has_cancel_button(cur, 0, &mut visited);
+    let running = subtree_has_cancel_button(cur, 0, &mut visited, deadline);
     unsafe { CFRelease(cur) };
     running
 }
@@ -1295,33 +1364,43 @@ fn is_text_blank(s: &str) -> bool {
     })
 }
 
+struct TextBoundsAcc {
+    min_y: f64,
+    max_y: f64,
+    max_right: f64,
+    found: bool,
+}
+
 fn collect_static_text_bounds(
     el: AXUIElementRef,
     depth: usize,
-    min_y: &mut f64,
-    max_y: &mut f64,
-    max_right: &mut f64,
-    found: &mut bool,
+    visited: &mut usize,
+    deadline: Instant,
+    acc: &mut TextBoundsAcc,
 ) {
-    if depth > 6 {
+    if depth > 6 || *visited > 200 || Instant::now() >= deadline {
         return;
     }
+    *visited += 1;
     if get_str_attr(el, "AXRole").as_deref() == Some("AXStaticText") {
         if let Some(r) = get_rect(el) {
-            *min_y = (*min_y).min(r.y);
-            *max_y = (*max_y).max(r.y + r.h);
-            *max_right = (*max_right).max(r.x + r.w);
-            *found = true;
+            acc.min_y = acc.min_y.min(r.y);
+            acc.max_y = acc.max_y.max(r.y + r.h);
+            acc.max_right = acc.max_right.max(r.x + r.w);
+            acc.found = true;
         }
         return;
     }
     if let Some(ch) = get_attr(el, "AXChildren") {
-        let n = unsafe { CFArrayGetCount(ch) };
+        let n = unsafe { CFArrayGetCount(ch) }.min(80);
         for i in 0..n {
+            if Instant::now() >= deadline {
+                break;
+            }
             let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
             if !c.is_null() {
                 unsafe { CFRetain(c) };
-                collect_static_text_bounds(c, depth + 1, min_y, max_y, max_right, found);
+                collect_static_text_bounds(c, depth + 1, visited, deadline, acc);
                 unsafe { CFRelease(c) };
             }
         }
@@ -1359,11 +1438,12 @@ fn inspect_caret_and_text_end(
     composer_el: AXUIElementRef,
     rect: Rect,
     live_text: &str,
+    deadline: Instant,
 ) -> (bool, Option<f64>) {
     if live_text.is_empty() {
         return (true, None);
     }
-    if live_text.contains('\n') || rect.h > 48.0 {
+    if live_text.contains('\n') || rect.h > 48.0 || Instant::now() >= deadline {
         return (false, None);
     }
 
@@ -1430,24 +1510,20 @@ fn inspect_caret_and_text_end(
     }
 
     // Tier 2: Child AXStaticText bounding rect
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    let mut max_right = f64::NEG_INFINITY;
-    let mut found = false;
-    collect_static_text_bounds(
-        composer_el,
-        0,
-        &mut min_y,
-        &mut max_y,
-        &mut max_right,
-        &mut found,
-    );
-    if found {
-        if max_y - min_y > 30.0 {
+    let mut acc = TextBoundsAcc {
+        min_y: f64::INFINITY,
+        max_y: f64::NEG_INFINITY,
+        max_right: f64::NEG_INFINITY,
+        found: false,
+    };
+    let mut visited = 0usize;
+    collect_static_text_bounds(composer_el, 0, &mut visited, deadline, &mut acc);
+    if acc.found {
+        if acc.max_y - acc.min_y > 30.0 {
             return (false, None);
         }
-        if max_right > rect.x + 2.0 && max_right < rect.x + rect.w {
-            return (true, Some(max_right));
+        if acc.max_right > rect.x + 2.0 && acc.max_right < rect.x + rect.w {
+            return (true, Some(acc.max_right));
         }
     }
 
@@ -1455,20 +1531,25 @@ fn inspect_caret_and_text_end(
     (true, None)
 }
 
-pub fn live_composer_text(composer_el: AXUIElementRef) -> String {
+fn live_composer_text_until(composer_el: AXUIElementRef, deadline: Instant) -> String {
     // Chromium/Lexical caches stale AXValue on contenteditable after Backspace/delete.
     // The placeholder sibling & live child AXStaticText nodes always reflect the true DOM state.
-    if has_placeholder_sibling(composer_el) {
+    if has_placeholder_sibling(composer_el, deadline) {
         return String::new();
     }
     let mut live = String::new();
-    collect_static_text(composer_el, 0, &mut live);
+    let mut visited = 0usize;
+    collect_static_text(composer_el, 0, &mut visited, deadline, &mut live);
     if !is_text_blank(&live) {
         return live;
     }
     // If no placeholder sibling AND no child static text, check AXChildren count:
     // empty Lexical paragraph has no AXStaticText children at all.
     String::new()
+}
+
+pub fn live_composer_text(composer_el: AXUIElementRef) -> String {
+    live_composer_text_until(composer_el, Instant::now() + AX_WALK_BUDGET)
 }
 
 pub fn inspect_composer(pid: i32) -> Option<ComposerInfo> {
@@ -1547,14 +1628,18 @@ pub fn inspect_composer(pid: i32) -> Option<ComposerInfo> {
         }
     }
 
-    let live_text = live_composer_text(element.as_ptr());
+    if Instant::now() >= deadline {
+        return None;
+    }
+
+    let live_text = live_composer_text_until(element.as_ptr(), deadline);
     let is_empty = is_text_blank(&live_text);
     let is_focused = get_bool_attr(element.as_ptr(), "AXFocused").unwrap_or(false);
-    let is_agent_running = detect_agent_running(element.as_ptr());
+    let is_agent_running = detect_agent_running(element.as_ptr(), deadline);
     let (caret_at_end, text_end_x) = if is_empty {
         (true, None)
     } else {
-        inspect_caret_and_text_end(element.as_ptr(), rect, &live_text)
+        inspect_caret_and_text_end(element.as_ptr(), rect, &live_text, deadline)
     };
 
     Some(ComposerInfo {

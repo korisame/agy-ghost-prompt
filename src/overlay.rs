@@ -25,7 +25,8 @@ use objc2_app_kit::{
     NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification,
 };
 use objc2_foundation::{
-    NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer,
+    NSActivityOptions, NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo,
+    NSRect, NSSize, NSString, NSTimer,
 };
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
@@ -45,8 +46,31 @@ static WAKEUP_SRC_PTR: AtomicUsize = AtomicUsize::new(0);
 static TAP_CMD_SRC_PTR: AtomicUsize = AtomicUsize::new(0);
 static TAP_PORT_PTR: AtomicUsize = AtomicUsize::new(0);
 static TAP_REENABLE_PENDING: AtomicBool = AtomicBool::new(false);
+static INSERT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn is_insert_in_flight() -> bool {
+    INSERT_IN_FLIGHT.load(Ordering::Acquire)
+}
+
+struct InsertInFlightGuard;
+impl Drop for InsertInFlightGuard {
+    fn drop(&mut self) {
+        INSERT_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+fn try_acquire_insert_guard() -> Option<InsertInFlightGuard> {
+    if dock::is_exec_in_flight() {
+        return None;
+    }
+    INSERT_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| InsertInFlightGuard)
+}
 
 const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
+const QOS_CLASS_USER_INTERACTIVE: libc::c_uint = 0x21;
 const TAP_CMD_QUEUE_MAX_UNSWALLOWED: usize = 64;
 const TAP_TIMEOUT_WINDOW: Duration = Duration::from_secs(10);
 const TAP_TIMEOUT_LOG_COOLDOWN: Duration = Duration::from_secs(30);
@@ -67,6 +91,7 @@ struct TapSnapshot {
     ui_visible: bool,
     antigravity_active: bool,
     inline_completion_enabled: bool,
+    stacked_picker_enabled: bool,
     picker_visible: bool,
     active_present: bool,
     active_inline_mode: bool,
@@ -91,6 +116,7 @@ impl TapSnapshot {
             ui_visible: false,
             antigravity_active: false,
             inline_completion_enabled: false,
+            stacked_picker_enabled: false,
             picker_visible: false,
             active_present: false,
             active_inline_mode: false,
@@ -132,6 +158,7 @@ impl TapSnapshot {
             ui_visible: st.ui.visible,
             antigravity_active: !st.last_window_title.is_empty(),
             inline_completion_enabled: st.user_config.inline_completion,
+            stacked_picker_enabled: st.user_config.stacked_picker,
             picker_visible: st.picker_ui.visible,
             active_present,
             active_inline_mode,
@@ -316,7 +343,7 @@ fn schedule_tap_reenable(delay: Duration) {
     {
         return;
     }
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("agy-ghost-tap-reenable".to_string())
         .spawn(move || {
             std::thread::sleep(delay);
@@ -326,6 +353,10 @@ fn schedule_tap_reenable(delay: Duration) {
                 unsafe { CGEventTapEnable(port, true) };
             }
         });
+    if spawned.is_err() {
+        TAP_REENABLE_PENDING.store(false, Ordering::Release);
+        reenable_event_tap_now(false);
+    }
 }
 
 /// Pure, lock-free-compatible event decision executed on the dedicated `CGEventTap` thread.
@@ -365,6 +396,7 @@ fn decide_tap_event(
         snap.dock_visible = !snap.dock_visible;
         snap.dock_editing = false;
         snap.dock_searching = false;
+        snap.dock_has_search_query = false;
         return TapDecision::SwallowToggleDock;
     }
 
@@ -390,13 +422,10 @@ fn decide_tap_event(
         }
         if snap.dock_searching {
             if keycode == KEYCODE_ESCAPE && !has_mods {
-                if snap.dock_has_search_query {
-                    snap.dock_has_search_query = false;
-                    snap.dock_searching = false;
-                } else {
-                    snap.dock_searching = false;
-                    snap.dock_visible = false;
-                }
+                // Mirrors DockUI::clear_or_exit_search: while searching, Esc exits search mode
+                // and keeps Ghost Dock visible even when search_query is empty.
+                snap.dock_has_search_query = false;
+                snap.dock_searching = false;
                 return TapDecision::SwallowAndForward;
             }
             if ((keycode == KEYCODE_DOWN || keycode == KEYCODE_UP) && !has_mods)
@@ -408,8 +437,10 @@ fn decide_tap_event(
                 return TapDecision::SwallowAndForward;
             }
             if (is_return && (option_only || !has_mods)) || (keycode == KEYCODE_TAB && !has_mods) {
-                snap.dock_searching = false;
-                snap.dock_visible = false;
+                if snap.dock_item_count > 0 {
+                    snap.dock_searching = false;
+                    snap.dock_visible = false;
+                }
                 return TapDecision::SwallowAndForward;
             }
             return TapDecision::PassThroughIgnore;
@@ -435,7 +466,9 @@ fn decide_tap_event(
             return TapDecision::SwallowAndForward;
         }
         if (is_return && (option_only || !has_mods)) || (keycode == KEYCODE_TAB && !has_mods) {
-            snap.dock_visible = false;
+            if snap.dock_item_count > 0 {
+                snap.dock_visible = false;
+            }
             return TapDecision::SwallowAndForward;
         }
         if keycode == KEYCODE_E && !has_mods {
@@ -531,6 +564,9 @@ fn decide_tap_event(
         && ((keycode == KEYCODE_TAB && shift_only)
             || ((keycode == KEYCODE_DOWN || keycode == KEYCODE_UP) && !has_mods))
     {
+        if snap.stacked_picker_enabled {
+            snap.picker_visible = true;
+        }
         return TapDecision::SwallowAndForward;
     }
 
@@ -543,6 +579,7 @@ fn decide_tap_event(
     // 4d. Option+Tab Accept & Send
     if snap.accept_and_send_enabled && keycode == KEYCODE_TAB && option_only {
         snap.clear_overlay_optimistically();
+        snap.has_active_action = false;
         return TapDecision::SwallowAndForward;
     }
 
@@ -971,6 +1008,13 @@ extern "C" {
     fn CFRunLoopWakeUp(rl: CFRunLoopRef);
     fn CFRunLoopRun();
     fn CFRelease(cf: *const c_void);
+}
+
+extern "C" {
+    fn pthread_set_qos_class_self_np(
+        qos_class: libc::c_uint,
+        relative_priority: libc::c_int,
+    ) -> libc::c_int;
 }
 
 fn daemon_log(msg: &str) {
@@ -2861,35 +2905,95 @@ extern "C" fn event_tap_callback(
 }
 
 fn spawn_accept_insertion(p: AcceptPayload) {
-    let _ = std::thread::Builder::new()
+    let Some(guard) = try_acquire_insert_guard() else {
+        daemon_log("Accepted ignored: another insertion is already in flight");
+        return;
+    };
+    let spawned = std::thread::Builder::new()
         .name("agy-ghost-insert".to_string())
         .spawn(move || {
-            if let Some(composer) = ax::inspect_composer(p.pid) {
-                let ok = if p.and_send {
-                    ax::insert_and_submit(&composer, &p.insert_text)
-                } else {
-                    ax::insert_into_composer(&composer, &p.insert_text)
-                };
-                daemon_log(&format!(
-                    "Accepted (inserted={}, sent={}): {:?}",
-                    ok,
-                    ok && p.and_send,
-                    p.insert_text
-                ));
-                if ok && p.first_accept {
-                    stats::record_accepted(&p.full_text, p.and_send);
-                    if !p.conv_id.is_empty() && p.conv_id != "test" {
-                        learning::record_accepted_offer(
-                            &p.conv_id,
-                            &p.full_text,
-                            p.project_key.as_deref(),
-                        );
-                    }
-                }
-            } else {
+            let _guard = guard;
+            if !ax::is_topmost_on_screen_window(p.pid) {
+                daemon_log("Accepted aborted: Antigravity is no longer frontmost");
+                return;
+            }
+            let Some(composer) = ax::inspect_composer(p.pid) else {
                 daemon_log("Accepted but composer not found");
+                return;
+            };
+            if composer.other_input_focused || !ax::is_topmost_on_screen_window(p.pid) {
+                daemon_log("Accepted aborted: focus moved away from Antigravity composer");
+                return;
+            }
+            if p.and_send {
+                ax::wait_for_modifiers_release(Duration::from_millis(450));
+                if !ax::is_topmost_on_screen_window(p.pid) {
+                    daemon_log("Accept & Send aborted: Antigravity lost foreground during modifier release");
+                    return;
+                }
+            }
+            let ok = if p.and_send {
+                ax::insert_and_submit(&composer, &p.insert_text)
+            } else {
+                ax::insert_into_composer(&composer, &p.insert_text)
+            };
+            daemon_log(&format!(
+                "Accepted (inserted={}, sent={}): {:?}",
+                ok,
+                ok && p.and_send,
+                p.insert_text
+            ));
+            if ok && p.first_accept {
+                stats::record_accepted(&p.full_text, p.and_send);
+                if !p.conv_id.is_empty() && p.conv_id != "test" {
+                    learning::record_accepted_offer(
+                        &p.conv_id,
+                        &p.full_text,
+                        p.project_key.as_deref(),
+                    );
+                }
             }
         });
+    if spawned.is_err() {
+        daemon_log("ERROR: failed to spawn agy-ghost-insert thread");
+    }
+}
+
+fn spawn_word_insertion(pid: i32, chunk: String) {
+    let Some(guard) = try_acquire_insert_guard() else {
+        daemon_log("Word accept ignored: another insertion is already in flight");
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("agy-ghost-word-insert".to_string())
+        .spawn(move || {
+            let ok = {
+                let _guard = guard;
+                if !ax::is_topmost_on_screen_window(pid) {
+                    daemon_log("Word accept aborted: Antigravity is no longer frontmost");
+                    false
+                } else if let Some(composer) = ax::inspect_composer(pid) {
+                    if composer.other_input_focused || !ax::is_topmost_on_screen_window(pid) {
+                        daemon_log("Word accept aborted: focus moved away from Antigravity composer");
+                        false
+                    } else if ax::insert_into_composer(&composer, &chunk) {
+                        daemon_log(&format!("Word accepted: {:?}", chunk));
+                        stats::record_word_accepted(&chunk);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if ok {
+                wake_main_loop();
+            }
+        });
+    if spawned.is_err() {
+        daemon_log("ERROR: failed to spawn agy-ghost-word-insert thread");
+    }
 }
 
 fn process_key_event_on_main(mtm: MainThreadMarker, keycode: i64, flags: u64) {
@@ -3109,6 +3213,14 @@ fn process_key_event_on_main(mtm: MainThreadMarker, keycode: i64, flags: u64) {
             return;
         }
 
+        // Guard all non-Dock composer/action-chip actions against focus switches that raced ahead
+        // of NSWorkspaceDidDeactivateApplicationNotification while main thread was busy.
+        if ax::frontmost_antigravity_pid().is_none() {
+            st.hide_all_composer_overlays();
+            st.last_window_title.clear();
+            return;
+        }
+
         // 2. Direct Action Chip hotkey (Option+O opens verified local deliverable with 0 AI turns)
         if option_only && keycode == KEYCODE_O && st.user_config.direct_action_chip {
             if let Some((_, ref chip)) = st.active_action {
@@ -3239,9 +3351,9 @@ fn process_key_event_on_main(mtm: MainThreadMarker, keycode: i64, flags: u64) {
                 st.picker_ui.hide();
                 st.active = None;
                 st.inline_dismissed_text = None;
-                st.typing_recheck_deadline =
-                    Some(Instant::now() + Duration::from_millis(TYPING_RECHECK_WINDOW_MS));
-                recheck_delay = Some(0.055);
+                st.typing_recheck_deadline = Some(
+                    Instant::now() + Duration::from_millis(TYPING_RECHECK_WINDOW_MS + 450),
+                );
                 to_insert_word = Some((pid, chunk));
                 return;
             }
@@ -3364,16 +3476,7 @@ fn process_key_event_on_main(mtm: MainThreadMarker, keycode: i64, flags: u64) {
     }
 
     if let Some((pid, chunk)) = to_insert_word {
-        let _ = std::thread::Builder::new()
-            .name("agy-ghost-word-insert".to_string())
-            .spawn(move || {
-                if let Some(composer) = ax::inspect_composer(pid) {
-                    if ax::insert_into_composer(&composer, &chunk) {
-                        daemon_log(&format!("Word accepted: {:?}", chunk));
-                        stats::record_word_accepted(&chunk);
-                    }
-                }
-            });
+        spawn_word_insertion(pid, chunk);
     }
 
     if let Some(p) = to_insert {
@@ -3604,6 +3707,23 @@ fn refresh_overlay_inner(
             st.hide_all_composer_overlays();
             st.delete_recheck_deadline = None;
             st.typing_recheck_deadline = None;
+            return;
+        }
+
+        if is_insert_in_flight() {
+            st.ui.hide();
+            st.picker_ui.hide();
+            st.active = None;
+            let timer = unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                    0.06,
+                    &st.event_target,
+                    objc2::sel!(onRefreshTimer:),
+                    None,
+                    false,
+                )
+            };
+            st.pending_timer = Some(timer);
             return;
         }
 
@@ -4299,6 +4419,11 @@ fn start_event_tap_thread() -> Result<(), String> {
     std::thread::Builder::new()
         .name("agy-ghost-event-tap".to_string())
         .spawn(move || {
+            // Elevate the dedicated CGEventTap thread to UserInteractive QoS so macOS never
+            // delays Mach wakeup delivery to background/efficiency scheduling buckets.
+            unsafe {
+                let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+            }
             let mask: u64 = 1u64 << K_CG_EVENT_KEY_DOWN;
             let tap = unsafe {
                 CGEventTapCreate(
@@ -4345,6 +4470,14 @@ fn start_event_tap_thread() -> Result<(), String> {
 
 pub fn run_daemon() {
     ax::ensure_global_ax_timeout();
+
+    // Opt out of macOS App Nap Mach-port wakeup coalescing while still allowing normal
+    // display/system sleep, so the dedicated CGEventTap thread wakes in microseconds.
+    let _nap_activity = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+        NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
+            | NSActivityOptions::LatencyCritical,
+        &NSString::from_str("Low-latency global CGEventTap delivery"),
+    );
 
     if !ax::prompt_accessibility_if_untrusted() {
         daemon_log(
@@ -4521,6 +4654,9 @@ pub fn run_daemon() {
             publish_tap_snapshot(st);
         }
     });
+
+    let _ = TAP_CMD_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()));
+    let _ = TAP_TIMEOUT_TRACKER.get_or_init(|| Mutex::new(TapTimeoutTracker::new()));
 
     if let Err(err) = start_event_tap_thread() {
         eprintln!(
@@ -5008,5 +5144,102 @@ mod tests {
         let (a_user, _) =
             tracker.record(t0 + Duration::from_secs(36), TapDisableReason::UserInput);
         assert_eq!(a_user, TapReenableAction::ReenableNow);
+    }
+
+    #[test]
+    fn tap_decision_handles_empty_search_esc_empty_dock_and_picker_optimistic_open() {
+        let mut snap = TapSnapshot::default_const();
+        snap.ghost_dock_enabled = true;
+        snap.dock_visible = true;
+        snap.dock_searching = true;
+        snap.dock_has_search_query = false;
+        snap.dock_item_count = 0;
+
+        // 1. Search mode with empty query: Esc exits search mode and keeps Ghost Dock visible
+        //    (matching DockUI::clear_or_exit_search), then second Esc closes Ghost Dock.
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_ESCAPE, 0, false),
+            TapDecision::SwallowAndForward
+        );
+        assert!(!snap.dock_searching);
+        assert!(snap.dock_visible);
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_ESCAPE, 0, false),
+            TapDecision::SwallowAndForward
+        );
+        assert!(!snap.dock_visible);
+
+        // 2. Empty Ghost Dock (0 items): Return/Tab must keep dock_visible=true (matches selected_item()==None)
+        snap.dock_visible = true;
+        snap.dock_searching = true;
+        snap.dock_item_count = 0;
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_RETURN, 0, false),
+            TapDecision::SwallowAndForward
+        );
+        assert!(snap.dock_visible);
+        assert!(snap.dock_searching);
+        snap.dock_searching = false;
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_TAB, 0, false),
+            TapDecision::SwallowAndForward
+        );
+        assert!(snap.dock_visible);
+
+        // 3. Option+Shift+G toggle clears stale dock_has_search_query
+        snap.dock_has_search_query = true;
+        let opt_shift = K_CG_EVENT_FLAG_MASK_ALTERNATE | K_CG_EVENT_FLAG_MASK_SHIFT;
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_G, opt_shift, false),
+            TapDecision::SwallowToggleDock
+        );
+        assert!(!snap.dock_visible);
+        assert!(!snap.dock_has_search_query);
+
+        // 4. Cycling with stacked_picker_enabled optimistically marks picker_visible so rapid digit pick swallows
+        snap.antigravity_active = true;
+        snap.ui_visible = true;
+        snap.active_present = true;
+        snap.active_suggestions_len = 3;
+        snap.stacked_picker_enabled = true;
+        snap.picker_visible = false;
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_DOWN, 0, false),
+            TapDecision::SwallowAndForward
+        );
+        assert!(snap.picker_visible);
+        assert_eq!(
+            decide_tap_event(&mut snap, 19, 0, false), // '2' -> idx 1
+            TapDecision::SwallowAndForward
+        );
+        assert!(!snap.ui_visible);
+
+        // 5. Option+Tab (Accept & Send) clears has_active_action optimistically
+        snap.ui_visible = true;
+        snap.active_present = true;
+        snap.accept_and_send_enabled = true;
+        snap.has_active_action = true;
+        assert_eq!(
+            decide_tap_event(&mut snap, KEYCODE_TAB, K_CG_EVENT_FLAG_MASK_ALTERNATE, false),
+            TapDecision::SwallowAndForward
+        );
+        assert!(!snap.ui_visible);
+        assert!(!snap.has_active_action);
+    }
+
+    #[test]
+    fn insert_in_flight_guard_serializes_and_releases_on_drop() {
+        assert!(!is_insert_in_flight());
+        {
+            let guard = try_acquire_insert_guard().expect("first acquire succeeds");
+            assert!(is_insert_in_flight());
+            assert!(
+                try_acquire_insert_guard().is_none(),
+                "second concurrent acquire must be rejected"
+            );
+            drop(guard);
+        }
+        assert!(!is_insert_in_flight());
+        let _guard2 = try_acquire_insert_guard().expect("re-acquire succeeds after drop");
     }
 }

@@ -351,6 +351,10 @@ pub fn run_install() -> Result<(), String> {
         <key>SuccessfulExit</key>
         <false/>
     </dict>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>ThrottleInterval</key>
     <integer>2</integer>
     <key>StandardOutPath</key>
