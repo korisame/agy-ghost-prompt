@@ -102,6 +102,7 @@ extern "C" {
     fn CFBooleanGetTypeID() -> usize;
     fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFArrayGetTypeID() -> usize;
     fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
     fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
@@ -296,6 +297,26 @@ fn get_str_attr(el: AXUIElementRef, name: &str) -> Option<String> {
     let s = cf_to_string(v);
     unsafe { CFRelease(v) };
     s
+}
+
+fn get_str_list_attr(el: AXUIElementRef, name: &str) -> Vec<String> {
+    let Some(arr) = get_attr(el, name) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    unsafe {
+        if CFGetTypeID(arr) == CFArrayGetTypeID() {
+            let n = CFArrayGetCount(arr).min(64);
+            for i in 0..n {
+                let item = CFArrayGetValueAtIndex(arr, i);
+                if let Some(s) = cf_to_string(item) {
+                    out.push(s);
+                }
+            }
+        }
+        CFRelease(arr);
+    }
+    out
 }
 
 fn get_bool_attr(el: AXUIElementRef, name: &str) -> Option<bool> {
@@ -1260,7 +1281,72 @@ fn collect_static_text(
     }
 }
 
-fn has_placeholder_sibling(composer_el: AXUIElementRef, deadline: Instant) -> bool {
+fn has_hidden_dom_class(dom_classes: &[String]) -> bool {
+    dom_classes.iter().any(|c| {
+        let low = c.trim().to_ascii_lowercase();
+        matches!(low.as_str(), "sr-only" | "visually-hidden" | "hidden")
+    })
+}
+
+fn rect_overlaps_composer(sibling: Rect, composer: Rect) -> bool {
+    if sibling.w < 20.0 || sibling.h < 12.0 {
+        return false;
+    }
+    let left = sibling.x.max(composer.x);
+    let top = sibling.y.max(composer.y);
+    let right = (sibling.x + sibling.w).min(composer.x + composer.w);
+    let bottom = (sibling.y + sibling.h).min(composer.y + composer.h);
+    let overlap_w = (right - left).max(0.0);
+    let overlap_h = (bottom - top).max(0.0);
+    let overlap_area = overlap_w * overlap_h;
+    overlap_area >= 0.5 * sibling.w * sibling.h
+}
+
+fn is_placeholder_sibling_match(
+    dom_classes: &[String],
+    sibling_rect: Option<Rect>,
+    composer_rect: Option<Rect>,
+    text: &str,
+) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || has_hidden_dom_class(dom_classes) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("conversation:") {
+        return false;
+    }
+    let Some(sib_r) = sibling_rect else {
+        return false;
+    };
+    if sib_r.w < 20.0 || sib_r.h < 12.0 {
+        return false;
+    }
+    if let Some(comp_r) = composer_rect {
+        if !rect_overlaps_composer(sib_r, comp_r) {
+            return false;
+        }
+    }
+    let known_placeholder_text = lower.contains("ask anything")
+        || lower.contains("@ to mention")
+        || lower.contains("/ for actions")
+        || lower.contains("send a message")
+        || lower.contains("type a message")
+        || lower.contains("follow up");
+    let has_pointer_events_none = dom_classes
+        .iter()
+        .any(|c| c.trim().eq_ignore_ascii_case("pointer-events-none"));
+    let has_absolute = dom_classes
+        .iter()
+        .any(|c| c.trim().eq_ignore_ascii_case("absolute"));
+    known_placeholder_text || (has_pointer_events_none && has_absolute)
+}
+
+fn has_placeholder_sibling(
+    composer_el: AXUIElementRef,
+    composer_rect: Option<Rect>,
+    deadline: Instant,
+) -> bool {
     if Instant::now() >= deadline {
         return false;
     }
@@ -1279,10 +1365,23 @@ fn has_placeholder_sibling(composer_el: AXUIElementRef, deadline: Instant) -> bo
                 continue;
             }
             if get_str_attr(c, "AXRole").as_deref() == Some("AXGroup") {
+                let dom_classes = get_str_list_attr(c, "AXDOMClassList");
+                if has_hidden_dom_class(&dom_classes) {
+                    continue;
+                }
+                let sib_rect = get_rect(c);
+                let Some(sr) = sib_rect else {
+                    continue;
+                };
+                if let Some(cr) = composer_rect {
+                    if !rect_overlaps_composer(sr, cr) {
+                        continue;
+                    }
+                }
                 let mut txt = String::new();
                 let mut visited = 0usize;
                 collect_static_text(c, 0, &mut visited, deadline, &mut txt);
-                if txt.contains("Ask anything") || !txt.trim().is_empty() {
+                if is_placeholder_sibling_match(&dom_classes, sib_rect, composer_rect, &txt) {
                     found = true;
                     break;
                 }
@@ -1531,10 +1630,14 @@ fn inspect_caret_and_text_end(
     (true, None)
 }
 
-fn live_composer_text_until(composer_el: AXUIElementRef, deadline: Instant) -> String {
+fn live_composer_text_until(
+    composer_el: AXUIElementRef,
+    composer_rect: Option<Rect>,
+    deadline: Instant,
+) -> String {
     // Chromium/Lexical caches stale AXValue on contenteditable after Backspace/delete.
     // The placeholder sibling & live child AXStaticText nodes always reflect the true DOM state.
-    if has_placeholder_sibling(composer_el, deadline) {
+    if has_placeholder_sibling(composer_el, composer_rect, deadline) {
         return String::new();
     }
     let mut live = String::new();
@@ -1549,7 +1652,8 @@ fn live_composer_text_until(composer_el: AXUIElementRef, deadline: Instant) -> S
 }
 
 pub fn live_composer_text(composer_el: AXUIElementRef) -> String {
-    live_composer_text_until(composer_el, Instant::now() + AX_WALK_BUDGET)
+    let rect = get_rect(composer_el);
+    live_composer_text_until(composer_el, rect, Instant::now() + AX_WALK_BUDGET)
 }
 
 pub fn inspect_composer(pid: i32) -> Option<ComposerInfo> {
@@ -1632,7 +1736,7 @@ pub fn inspect_composer(pid: i32) -> Option<ComposerInfo> {
         return None;
     }
 
-    let live_text = live_composer_text_until(element.as_ptr(), deadline);
+    let live_text = live_composer_text_until(element.as_ptr(), Some(rect), deadline);
     let is_empty = is_text_blank(&live_text);
     let is_focused = get_bool_attr(element.as_ptr(), "AXFocused").unwrap_or(false);
     let is_agent_running = detect_agent_running(element.as_ptr(), deadline);
@@ -1917,5 +2021,103 @@ mod tests {
         ));
         assert!(sidebar_title_matches("docs-portal: Quickstart...", &target));
         assert!(!sidebar_title_matches("Explore", &target));
+    }
+
+    #[test]
+    fn rejects_sr_only_conversation_label_as_placeholder() {
+        let comp = Rect {
+            x: 646.0,
+            y: 1010.0,
+            w: 758.0,
+            h: 40.0,
+        };
+        let sr_classes = vec!["sr-only".to_string(), "select-none".to_string()];
+        let sr_rect = Some(Rect {
+            x: 645.0,
+            y: 1049.0,
+            w: 1.0,
+            h: 1.0,
+        });
+        assert!(!is_placeholder_sibling_match(
+            &sr_classes,
+            sr_rect,
+            Some(comp),
+            "Conversation: billing-api: Stripe webhook retry"
+        ));
+        assert!(!is_placeholder_sibling_match(
+            &sr_classes,
+            None,
+            Some(comp),
+            "Conversation: billing-api: Stripe webhook retry"
+        ));
+        let visible_overlap = Some(Rect {
+            x: 654.0,
+            y: 1018.0,
+            w: 742.0,
+            h: 24.0,
+        });
+        assert!(!is_placeholder_sibling_match(
+            &[],
+            visible_overlap,
+            Some(comp),
+            "Conversation: billing-api: Stripe webhook retry"
+        ));
+    }
+
+    #[test]
+    fn accepts_visible_composer_placeholders_and_rejects_unrelated_groups() {
+        let comp = Rect {
+            x: 646.0,
+            y: 1010.0,
+            w: 758.0,
+            h: 40.0,
+        };
+        let ph_rect = Some(Rect {
+            x: 654.0,
+            y: 1018.0,
+            w: 742.0,
+            h: 24.0,
+        });
+        let overlay_classes = vec![
+            "pointer-events-none".to_string(),
+            "absolute".to_string(),
+            "left-2".to_string(),
+        ];
+        assert!(is_placeholder_sibling_match(
+            &overlay_classes,
+            ph_rect,
+            Some(comp),
+            "Ask anything, @ to mention, / for actions"
+        ));
+        assert!(is_placeholder_sibling_match(
+            &overlay_classes,
+            ph_rect,
+            Some(comp),
+            "Chiedi qualsiasi cosa..."
+        ));
+        assert!(is_placeholder_sibling_match(
+            &[],
+            ph_rect,
+            Some(comp),
+            "Ask anything"
+        ));
+        let outside_rect = Some(Rect {
+            x: 646.0,
+            y: 960.0,
+            w: 300.0,
+            h: 28.0,
+        });
+        assert!(!is_placeholder_sibling_match(
+            &overlay_classes,
+            outside_rect,
+            Some(comp),
+            "Ask anything, @ to mention, / for actions"
+        ));
+        assert!(!is_placeholder_sibling_match(
+            &["flex".to_string()],
+            ph_rect,
+            Some(comp),
+            "1/3 ready"
+        ));
     }
 }

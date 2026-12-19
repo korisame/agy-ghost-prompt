@@ -2,6 +2,11 @@
 
 All notable changes to `agy-ghost-prompt` are documented here.
 
+## [v0.6.2] - 2026-12-19
+
+### Bug Fixes
+- **Composer placeholder detection on newer Antigravity builds (`src/ax.rs`)**: ignored hidden `sr-only` / `visually-hidden` / `hidden` sibling groups (such as Antigravity's new permanent `1x1` `"Conversation: <title>"` screen-reader label) and required placeholder candidates to visibly overlap the composer rect with known placeholder wording or `pointer-events-none absolute` overlay styling. Fixes the ghost overlay reappearing over typed or `Tab`-accepted prompts, restores inline prefix completion, and fixes Ghost Dock's verified insertion check.
+
 ## [v0.6.1] - 2026-12-16
 
 ### Bug Fixes & Responsiveness
