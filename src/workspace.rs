@@ -151,14 +151,36 @@ pub fn find_git_root(start: &Path) -> Option<PathBuf> {
 }
 
 /// Fallback when a conversation has no attached workspace: extract the most recently referenced
-/// local filesystem paths from the tail of the transcript so git pulse still finds the active repo.
+/// local filesystem paths ONLY from the latest turn (since the final `USER_INPUT`) so git pulse
+/// never pulls dirty state from an old repo after a topic pivot in a long chat.
 pub fn extract_recent_paths_from_transcript(transcript_content: &str) -> Vec<PathBuf> {
+    let mut latest_turn_lines: Vec<&str> = Vec::new();
+    let mut parsed_any = false;
+    for line in transcript_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(step) = serde_json::from_str::<RawTranscriptStep>(trimmed) {
+            parsed_any = true;
+            if step.step_type == "USER_INPUT" {
+                latest_turn_lines.clear();
+            }
+            latest_turn_lines.push(trimmed);
+        }
+    }
+
+    let scan_lines: Vec<&str> = if parsed_any {
+        latest_turn_lines
+    } else {
+        let all: Vec<&str> = transcript_content.lines().collect();
+        let start = all.len().saturating_sub(24);
+        all[start..].to_vec()
+    };
+
     let mut out = Vec::new();
-    let lines: Vec<&str> = transcript_content.lines().collect();
-    let start = lines.len().saturating_sub(24);
-    for line in lines[start..].iter().rev() {
-        // Look for `file:///...` links and `/Users/...` absolute paths
-        let mut cursor = *line;
+    for line in scan_lines.into_iter().rev() {
+        let mut cursor = line;
         while let Some(idx) = cursor.find("file:///") {
             let tail = &cursor[idx..];
             let end = tail
@@ -815,10 +837,19 @@ mod tests {
     }
 
     #[test]
-    fn extracts_recent_paths_ignoring_brain_dir() {
+    fn extracts_recent_paths_ignoring_brain_dir_and_earlier_turns() {
         let line = r#"{"type":"PLANNER_RESPONSE","content":"Fixed [worker.rs](file:///Users/dev/repo/src/worker.rs#L10) and [log](file:///Users/dev/.gemini/antigravity/brain/abc/log.txt)"}"#;
         let paths = extract_recent_paths_from_transcript(line);
         assert_eq!(paths, vec![PathBuf::from("/Users/dev/repo/src/worker.rs")]);
+
+        let multi_turn = "\
+{\"type\":\"USER_INPUT\",\"content\":\"old topic\"}
+{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Edited [old.rs](file:///Users/dev/old-repo/src/old.rs)\"}
+{\"type\":\"USER_INPUT\",\"content\":\"new topic\"}
+{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Checked [new.md](file:///Users/dev/new-repo/README.md)\"}
+";
+        let latest = extract_recent_paths_from_transcript(multi_turn);
+        assert_eq!(latest, vec![PathBuf::from("/Users/dev/new-repo/README.md")]);
     }
 
     #[test]

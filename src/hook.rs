@@ -255,8 +255,161 @@ pub struct DialogueSnapshot {
     pub dialogue: String,
     pub latest_user_message: String,
     pub latest_assistant_message: String,
+    pub latest_exchange_text: String,
     pub recent_user_messages: String,
     pub user_turn_count: usize,
+    pub topic_pivoted: bool,
+}
+
+const EXPLICIT_PIVOT_CUES: &[&str] = &[
+    "cambiando discorso",
+    "cambia discorso",
+    "cambio argomento",
+    "cambiando argomento",
+    "un'altra cosa",
+    "altra cosa",
+    "altro argomento",
+    "ora passiamo",
+    "adesso passiamo",
+    "passiamo a ",
+    "a parte questo",
+    "nuovo argomento",
+    "nuova cosa",
+    "altra chat",
+    "dimentica quello",
+    "lascia stare ",
+    "changing topic",
+    "change of topic",
+    "new topic",
+    "different topic",
+    "unrelated",
+    "on another note",
+    "switching to ",
+    "switch to ",
+    "moving on to ",
+    "move on to ",
+    "next task",
+    "forget that",
+    "never mind",
+    "by the way,",
+    "btw,",
+];
+
+/// Detects when the user's latest message shifts to a new topic inside a long conversation.
+pub fn is_topic_pivot(prev_user: &str, prev_assistant: &str, latest_user: &str) -> bool {
+    let low = latest_user.to_lowercase();
+    if EXPLICIT_PIVOT_CUES.iter().any(|cue| low.contains(cue)) {
+        return true;
+    }
+    let latest_tokens = crate::learning::content_tokens(latest_user);
+    if latest_tokens.len() < 3 {
+        return false;
+    }
+    let prev_combined = format!("{}\n{}", prev_user, prev_assistant);
+    if crate::learning::content_tokens(&prev_combined).is_empty() {
+        return false;
+    }
+    !crate::learning::has_topic_overlap(latest_user, &prev_combined)
+}
+
+#[derive(Debug, Default)]
+struct Exchange {
+    user: String,
+    assistant: String,
+}
+
+pub fn extract_recent_dialogue_from_str(content: &str) -> Option<DialogueSnapshot> {
+    let mut exchanges: Vec<Exchange> = Vec::new();
+    let mut user_msgs: Vec<String> = Vec::new();
+    let mut latest_assistant_message = String::new();
+    let mut user_turn_count = 0usize;
+
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(step) = serde_json::from_str::<TranscriptStep>(line) else {
+            continue;
+        };
+        if step.step_type == "USER_INPUT" && !step.content.trim().is_empty() {
+            let cleaned = strip_user_tags(&step.content);
+            if !cleaned.is_empty() {
+                user_turn_count += 1;
+                user_msgs.push(truncate_chars(&cleaned, 140));
+                exchanges.push(Exchange {
+                    user: cleaned,
+                    assistant: String::new(),
+                });
+            }
+        } else if step.step_type == "PLANNER_RESPONSE" && !step.content.trim().is_empty() {
+            let trimmed = step.content.trim();
+            latest_assistant_message = truncate_chars(trimmed, 1400);
+            if exchanges.is_empty() {
+                exchanges.push(Exchange::default());
+            }
+            let last_ex = exchanges.last_mut().unwrap();
+            if trimmed.chars().count() < 40 && !last_ex.assistant.is_empty() {
+                let tail: String = last_ex
+                    .assistant
+                    .chars()
+                    .rev()
+                    .take(260)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                last_ex.assistant = format!("{}\n{}", tail, trimmed);
+            } else {
+                last_ex.assistant = trimmed.to_string();
+            }
+        }
+    }
+
+    let latest = exchanges.last()?;
+    let latest_user_message = user_msgs.last().cloned().unwrap_or_default();
+    let u_start = user_msgs.len().saturating_sub(3);
+    let recent_user_messages = user_msgs[u_start..].join(" | ");
+
+    let latest_user_block = truncate_chars(&latest.user, 500);
+    let latest_assistant_block = truncate_chars(&latest.assistant, 1400);
+    let latest_exchange_text = format!("{}\n{}", latest.user, latest.assistant);
+
+    let (topic_pivoted, dialogue) = if exchanges.len() >= 2 {
+        let prev = &exchanges[exchanges.len() - 2];
+        let pivoted = is_topic_pivot(&prev.user, &prev.assistant, &latest.user);
+        if pivoted {
+            let d = format!(
+                "<latest_exchange>\nUSER: {}\n\nASSISTANT: {}\n</latest_exchange>",
+                latest_user_block, latest_assistant_block
+            );
+            (true, d)
+        } else {
+            let prev_u = truncate_chars(&prev.user, 200);
+            let prev_a = truncate_chars(&prev.assistant, 350);
+            let d = format!(
+                "<prior_exchange_background>\nUSER: {}\n\nASSISTANT: {}\n</prior_exchange_background>\n\n<latest_exchange>\nUSER: {}\n\nASSISTANT: {}\n</latest_exchange>",
+                prev_u, prev_a, latest_user_block, latest_assistant_block
+            );
+            (false, d)
+        }
+    } else {
+        let d = format!(
+            "<latest_exchange>\nUSER: {}\n\nASSISTANT: {}\n</latest_exchange>",
+            latest_user_block, latest_assistant_block
+        );
+        (false, d)
+    };
+
+    Some(DialogueSnapshot {
+        dialogue,
+        latest_user_message,
+        latest_assistant_message,
+        latest_exchange_text,
+        recent_user_messages,
+        user_turn_count,
+        topic_pivoted,
+    })
 }
 
 /// Strips markdown clutter/links/code fences into a crisp single-paragraph preview (for Ghost Dock).
@@ -446,57 +599,7 @@ pub fn read_last_assistant_tail_fast(transcript_path: &str) -> Option<String> {
 
 pub fn extract_recent_dialogue(transcript_path: &str) -> Option<DialogueSnapshot> {
     let content = fs::read_to_string(transcript_path).ok()?;
-    let mut turns: Vec<(&'static str, String)> = Vec::new();
-    let mut user_msgs: Vec<String> = Vec::new();
-    let mut latest_assistant_message = String::new();
-    let mut user_turn_count = 0usize;
-
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(step) = serde_json::from_str::<TranscriptStep>(line) else {
-            continue;
-        };
-        if step.step_type == "USER_INPUT" && !step.content.trim().is_empty() {
-            let cleaned = strip_user_tags(&step.content);
-            if !cleaned.is_empty() {
-                user_turn_count += 1;
-                user_msgs.push(truncate_chars(&cleaned, 140));
-                turns.push(("USER", truncate_chars(&cleaned, 450)));
-            }
-        } else if step.step_type == "PLANNER_RESPONSE" && !step.content.trim().is_empty() {
-            let trimmed = truncate_chars(step.content.trim(), 1200);
-            latest_assistant_message = trimmed.clone();
-            turns.push(("ASSISTANT", trimmed));
-        }
-    }
-
-    if turns.is_empty() {
-        return None;
-    }
-
-    let latest_user_message = user_msgs.last().cloned().unwrap_or_default();
-    let u_start = user_msgs.len().saturating_sub(3);
-    let recent_user_messages = user_msgs[u_start..].join(" | ");
-
-    let start = turns.len().saturating_sub(4);
-    let mut dialogue = String::new();
-    for (role, text) in &turns[start..] {
-        dialogue.push_str(role);
-        dialogue.push_str(": ");
-        dialogue.push_str(text);
-        dialogue.push_str("\n\n");
-    }
-
-    Some(DialogueSnapshot {
-        dialogue,
-        latest_user_message,
-        latest_assistant_message,
-        recent_user_messages,
-        user_turn_count,
-    })
+    extract_recent_dialogue_from_str(&content)
 }
 
 pub fn clean_single_suggestion(raw: &str, max_chars: usize) -> Option<String> {
@@ -966,55 +1069,6 @@ pub fn resolve_conversation_id_for_window_title(
     resolve_conversation_id_in_db(&db_path, window_title)
 }
 
-/// Returns up to `limit` other recently modified top-level conversation titles from SQLite
-/// (excluding `exclude_conv_id`), used as lightweight cross-chat reference hints.
-pub fn recent_other_conversation_titles(exclude_conv_id: &str, limit: usize) -> Vec<String> {
-    if limit == 0 {
-        return Vec::new();
-    }
-    let Some(db_path) = conversation_summaries_db_path() else {
-        return Vec::new();
-    };
-    let Ok(db) = open_sqlite_readonly_safe(&db_path, 50) else {
-        return Vec::new();
-    };
-    let sql = CString::new(
-        "SELECT conversation_id, title FROM conversation_summaries \
-         WHERE title != '' AND nesting_depth = 0 AND parent_conversation_id = '' \
-         ORDER BY last_modified_time DESC LIMIT 16",
-    )
-    .unwrap();
-    let mut stmt: *mut c_void = ptr::null_mut();
-    if unsafe { sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) } != SQLITE_OK
-        || stmt.is_null()
-    {
-        unsafe { sqlite3_close(db) };
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    loop {
-        if unsafe { sqlite3_step(stmt) } != SQLITE_ROW {
-            break;
-        }
-        let cid = col_str(stmt, 0);
-        let title = col_str(stmt, 1);
-        if cid == exclude_conv_id || is_generic_window_title(&title) {
-            continue;
-        }
-        if !out.iter().any(|t: &String| t.eq_ignore_ascii_case(&title)) {
-            out.push(title);
-            if out.len() >= limit {
-                break;
-            }
-        }
-    }
-    unsafe {
-        sqlite3_finalize(stmt);
-        sqlite3_close(db);
-    }
-    out
-}
-
 /// Fast read-only lookup of a conversation's latest live title from SQLite (for Ghost Dock display).
 pub fn live_title_for_conversation_fast(conversation_id: &str) -> Option<String> {
     if conversation_id.is_empty() {
@@ -1379,6 +1433,7 @@ pub fn build_prompt(
          - Echo req_id \"{}\" verbatim in the JSON \"req_id\" field.\n\
          - Write every suggestion from the USER's perspective (an actionable command, direct answer/confirmation, or short follow-up question the user would send to the assistant; NEVER a question from the assistant to the user).\n\
          - Make the 3 suggestions genuinely distinct: #1 = most likely immediate next action or direct answer; #2 = strong alternative or refinement; #3 = natural verification, diff check, or follow-up question.\n\
+         - CRITICAL RECENCY & TOPIC RULE: Base ALL 3 suggestions EXCLUSIVELY on <latest_exchange>. Use <prior_exchange_background> (if present) ONLY to resolve pronouns. If the user shifted to a new task or topic, NEVER bring back unfinished questions, people, files, or tasks from earlier turns or earlier topics.\n\
          - CRITICAL LANGUAGE RULE: Look at the user's MOST RECENT message (\"{}\"). Write ALL suggestions STRICTLY in THAT EXACT language (e.g. if they just switched between Italian and English, switch immediately on this turn, even if earlier messages, code, or the assistant's reply use another language).\n\
          {}{}\
          - Match the user's casual/direct tone. Each suggestion should be one concise line (4 to 14 words, max 95 characters), with no markdown or bullets.\n\
@@ -1470,8 +1525,12 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
     let lang = crate::learning::detect_language(&snap.latest_user_message);
     let learning_context = if cfg.personalize_style {
         let fallback = stats::recent_style_examples(12);
-        let other_chats = recent_other_conversation_titles(conversation_id, 3);
-        crate::learning::build_prompt_context(&project_key, lang, &fallback, &other_chats)
+        crate::learning::build_prompt_context(
+            &project_key,
+            lang,
+            &fallback,
+            &snap.latest_exchange_text,
+        )
     } else {
         String::new()
     };
@@ -1574,8 +1633,10 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
                 window_title.clone(),
                 now_secs(),
             )
-            .map(|e| e.with_context(snippet, attention, Some(transcript_path.to_string())))
-            {
+            .map(|e| {
+                e.with_context(snippet, attention, Some(transcript_path.to_string()))
+                    .with_turn_count(snap.user_turn_count)
+            }) {
                 if let Err(e) = save_suggestion(entry) {
                     append_log(&format!("save_suggestion error: {}", e));
                 } else {
@@ -1933,5 +1994,46 @@ mod tests {
             detect_attention_kind("Exported report successfully.", None, false),
             None
         );
+    }
+
+    #[test]
+    fn isolates_latest_exchange_on_topic_pivot_and_keeps_multiple_preambles() {
+        let explicit_pivot = "\
+{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Debugga il crash di cargo clippy in worker.rs</USER_REQUEST>\"}
+{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Ho trovato il warning in worker.rs. Vuoi che applichi la patch?\"}
+{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Cambiando discorso, mi consigli un ristorante giapponese a Firenze?</USER_REQUEST>\"}
+{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Certo, puoi provare Momoyama o Koko.\"}
+";
+        let s1 = extract_recent_dialogue_from_str(explicit_pivot).expect("snapshot");
+        assert!(s1.topic_pivoted);
+        assert!(!s1.dialogue.contains("<prior_exchange_background>"));
+        assert!(!s1.dialogue.contains("worker.rs"));
+        assert!(s1.dialogue.contains("Momoyama"));
+
+        let implicit_pivot = "\
+{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Controlla gli errori del build arm64 e sistema cargo test</USER_REQUEST>\"}
+{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Build arm64 fallito sul linker. Vuoi aggiornare Cargo.toml?\"}
+{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Quale vino rosso abbinare alla bistecca fiorentina stasera?</USER_REQUEST>\"}
+{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Un Chianti Classico Riserva o un Brunello di Montalcino.\"}
+";
+        let s2 = extract_recent_dialogue_from_str(implicit_pivot).expect("snapshot");
+        assert!(s2.topic_pivoted);
+        assert!(!s2.dialogue.contains("<prior_exchange_background>"));
+        assert!(!s2.dialogue.contains("Cargo.toml"));
+
+        let continuation = "\
+{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Controlla gli errori del build arm64</USER_REQUEST>\"}
+{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Trovato un warning di clippy. Vuoi che lo corregga?\"}
+{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Sì, procedi</USER_REQUEST>\"}
+{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Sto controllando il file...\"}
+{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Fatto, tutti i test passano.\"}
+";
+        let s3 = extract_recent_dialogue_from_str(continuation).expect("snapshot");
+        assert!(!s3.topic_pivoted);
+        assert!(s3.dialogue.contains("<prior_exchange_background>"));
+        assert!(s3.dialogue.contains("build arm64"));
+        assert!(s3.dialogue.contains("Sì, procedi"));
+        assert!(s3.dialogue.contains("Fatto, tutti i test passano."));
+        assert_eq!(s3.user_turn_count, 2);
     }
 }

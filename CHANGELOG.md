@@ -2,6 +2,15 @@
 
 All notable changes to `agy-ghost-prompt` are documented here.
 
+## [v0.6.3] - 2026-12-22
+
+### Bug Fixes & Suggestion Freshness
+- **Eliminated stale cross-topic inline completions (`src/overlay.rs`, `src/stats.rs`)**: removed the global `recent_accepted` history tier from inline autocomplete so typing only completes against the current turn's active suggestions, and raised mid-sentence keyword matching to 4+ non-stopword characters.
+- **Topic-pivot isolation in long chats (`src/hook.rs`)**: grouped transcripts into `USER_INPUT` + `PLANNER_RESPONSE` exchanges, added explicit and implicit topic-pivot detection (`is_topic_pivot`), dropped `<prior_exchange_background>` automatically when a chat switches topic, and strengthened the prompt recency rule so old unanswered questions never resurface.
+- **Topic-filtered learning memory (`src/learning.rs`)**: replaced verbatim unrelated style examples, `global_edits`, and `other_active_chats` titles with a topic-free abstract style profile (average length and safe generic openers), and gated project-local preferred examples, edits, and avoided phrasings on content-token overlap with the current exchange.
+- **Latest-turn workspace path scoping (`src/workspace.rs`)**: restricted fallback `file:///` repo detection to the latest turn after the final `USER_INPUT` so dirty git state from earlier topics never leaks in.
+- **Monotonic turn tracking and shorter warm sessions (`src/state.rs`, `src/worker.rs`)**: added backward-compatible `user_turn_count` on `SuggestionEntry` to reject late writes from older turns and proactively clear stale entries when a conversation advances (without flickering on same-turn `R` regeneration), and tightened `MAX_TURNS_PER_SESSION` from 12 to 6.
+
 ## [v0.6.2] - 2026-12-19
 
 ### Bug Fixes

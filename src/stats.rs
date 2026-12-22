@@ -202,13 +202,6 @@ pub fn reset_stats() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Returns recently accepted prompts newest-first (for Fish-shell inline prefix completion).
-pub fn recent_accepted_prompts() -> Vec<String> {
-    let mut items = load_stats().recent_accepted;
-    items.reverse();
-    items
-}
-
 pub fn recent_style_examples(limit: usize) -> Vec<String> {
     let st = load_stats();
     let len = st.recent_accepted.len();

@@ -706,9 +706,64 @@ const FADE_IN_SECS: f64 = 0.12;
 const DELETE_RECHECK_WINDOW_MS: u64 = 800;
 const TYPING_RECHECK_WINDOW_MS: u64 = 450;
 const TAB_INSERT_SUPPRESS_MS: u64 = 350;
-const MIN_HISTORY_PREFIX_CHARS: usize = 3;
 const MIN_LEADIN_PREFIX_CHARS: usize = 2;
-const MIN_MID_SENTENCE_CHARS: usize = 3;
+const MIN_MID_SENTENCE_CHARS: usize = 4;
+
+fn is_inline_stopword(s: &str) -> bool {
+    let low = s.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "per"
+            | "che"
+            | "con"
+            | "non"
+            | "una"
+            | "uno"
+            | "gli"
+            | "del"
+            | "dei"
+            | "nel"
+            | "sul"
+            | "tra"
+            | "fra"
+            | "sono"
+            | "come"
+            | "cosa"
+            | "dove"
+            | "quando"
+            | "quindi"
+            | "allora"
+            | "anche"
+            | "solo"
+            | "tutto"
+            | "molto"
+            | "questo"
+            | "questa"
+            | "quello"
+            | "quella"
+            | "perfetto"
+            | "ottimo"
+            | "grazie"
+            | "the"
+            | "and"
+            | "for"
+            | "with"
+            | "that"
+            | "this"
+            | "from"
+            | "have"
+            | "what"
+            | "when"
+            | "where"
+            | "also"
+            | "just"
+            | "then"
+            | "into"
+            | "about"
+            | "some"
+            | "more"
+    )
+}
 
 const CONVERSATIONAL_LEAD_INS: &[&str] = &[
     "sounds good, ",
@@ -768,10 +823,13 @@ pub fn strip_conversational_lead_in(candidate: &str) -> Option<&str> {
 }
 
 /// Case-insensitive word-boundary substring matcher inside `candidate`, returning the remaining
-/// suffix after `typed` (requires `typed` >= 3 chars and remaining suffix >= 3 chars).
+/// suffix after `typed` (requires `typed` >= 4 chars, non-stopword, and remaining suffix >= 3 chars).
 pub fn match_word_boundary_substring(candidate: &str, typed: &str) -> Option<String> {
     let typed_chars: Vec<char> = typed.chars().collect();
-    if typed_chars.len() < MIN_MID_SENTENCE_CHARS || typed.trim().is_empty() || typed.contains('\n')
+    if typed_chars.len() < MIN_MID_SENTENCE_CHARS
+        || typed.trim().is_empty()
+        || typed.contains('\n')
+        || is_inline_stopword(typed)
     {
         return None;
     }
@@ -846,7 +904,6 @@ pub fn next_word_chunk(text: &str) -> Option<String> {
 pub struct PrefixMatch {
     pub full_text: String,
     pub suffix: String,
-    pub from_history: bool,
 }
 
 /// Unicode-safe, case-insensitive prefix matcher returning the exact remaining suffix of `candidate`
@@ -873,28 +930,23 @@ pub fn strip_prefix_case_insensitive(candidate: &str, typed: &str) -> Option<Str
     }
 }
 
-/// Smart Fish-shell inline completion in priority order (deduplicated, capped at 3):
+/// Smart Fish-shell inline completion scoped strictly to the current turn's chat suggestions
+/// (deduplicated, capped at 3):
 /// 1. Exact prefix on current chat suggestions (1+ chars)
 /// 2. Lead-in-stripped prefix on current chat suggestions (2+ chars, skips "Perfetto, " / "Ok, ")
-/// 3. Word-boundary mid-sentence match on current chat suggestions (3+ chars)
-/// 4. Exact or lead-in-stripped prefix on recently accepted history (3+ chars)
-pub fn match_prefix_candidates(
-    typed: &str,
-    chat_suggestions: &[String],
-    recent_accepted: &[String],
-) -> Vec<PrefixMatch> {
-    if typed.is_empty() || typed.trim().is_empty() || typed.contains('\n') {
+/// 3. Word-boundary mid-sentence match on current chat suggestions (4+ chars, non-stopword)
+pub fn match_prefix_candidates(typed: &str, chat_suggestions: &[String]) -> Vec<PrefixMatch> {
+    if typed.is_empty() || typed.trim().is_empty() || typed.contains('\n') || chat_suggestions.is_empty() {
         return Vec::new();
     }
     let typed_len = typed.chars().count();
     let mut out: Vec<PrefixMatch> = Vec::new();
 
-    let push_if_new = |out: &mut Vec<PrefixMatch>, full: &str, suffix: String, from_history: bool| {
+    let push_if_new = |out: &mut Vec<PrefixMatch>, full: &str, suffix: String| {
         if !out.iter().any(|m| m.full_text.eq_ignore_ascii_case(full)) {
             out.push(PrefixMatch {
                 full_text: full.to_string(),
                 suffix,
-                from_history,
             });
         }
     };
@@ -902,7 +954,7 @@ pub fn match_prefix_candidates(
     // Tier 1: exact prefix on current chat
     for cand in chat_suggestions {
         if let Some(suffix) = strip_prefix_case_insensitive(cand, typed) {
-            push_if_new(&mut out, cand, suffix, false);
+            push_if_new(&mut out, cand, suffix);
             if out.len() >= 3 {
                 return out;
             }
@@ -914,7 +966,7 @@ pub fn match_prefix_candidates(
         for cand in chat_suggestions {
             if let Some(body) = strip_conversational_lead_in(cand) {
                 if let Some(suffix) = strip_prefix_case_insensitive(body, typed) {
-                    push_if_new(&mut out, cand, suffix, false);
+                    push_if_new(&mut out, cand, suffix);
                     if out.len() >= 3 {
                         return out;
                     }
@@ -923,28 +975,13 @@ pub fn match_prefix_candidates(
         }
     }
 
-    // Tier 3: word-boundary mid-sentence match on current chat (3+ chars)
+    // Tier 3: word-boundary mid-sentence match on current chat (4+ chars, non-stopword)
     if typed_len >= MIN_MID_SENTENCE_CHARS {
         for cand in chat_suggestions {
             if let Some(suffix) = match_word_boundary_substring(cand, typed) {
-                push_if_new(&mut out, cand, suffix, false);
+                push_if_new(&mut out, cand, suffix);
                 if out.len() >= 3 {
                     return out;
-                }
-            }
-        }
-    }
-
-    // Tier 4: exact + lead-in-stripped prefix on recent accepted history (3+ chars)
-    if typed_len >= MIN_HISTORY_PREFIX_CHARS {
-        for hist in recent_accepted {
-            if let Some(suffix) = strip_prefix_case_insensitive(hist, typed).or_else(|| {
-                strip_conversational_lead_in(hist)
-                    .and_then(|body| strip_prefix_case_insensitive(body, typed))
-            }) {
-                push_if_new(&mut out, hist, suffix, true);
-                if out.len() >= 3 {
-                    break;
                 }
             }
         }
@@ -2408,7 +2445,6 @@ struct DaemonState {
     state_mtime: Option<SystemTime>,
     user_config: UserConfig,
     config_mtime: Option<SystemTime>,
-    recent_accepted: Vec<String>,
     stats_mtime: Option<SystemTime>,
     available_update: Option<(String, String)>,
     update_mtime: Option<SystemTime>,
@@ -3685,11 +3721,10 @@ fn refresh_overlay_inner(
             *refresh_prefs = true;
         }
 
-        // Reload recent_accepted from stats.json only when mtime changed (zero idle I/O)
+        // Reload stats mtime for Preferences live updates (inline completion never pulls stale history)
         let stp = stats::stats_path();
         let stats_mtime = fs::metadata(&stp).ok().and_then(|m| m.modified().ok());
         if st.stats_mtime != stats_mtime {
-            st.recent_accepted = stats::recent_accepted_prompts();
             st.stats_mtime = stats_mtime;
             *refresh_prefs = true;
         }
@@ -3855,11 +3890,11 @@ fn refresh_overlay_inner(
                     ),
                 };
 
-                let matches = match_prefix_candidates(
-                    &composer.live_text,
-                    &chat_suggestions,
-                    &st.recent_accepted,
-                );
+                let matches = if chat_suggestions.is_empty() {
+                    Vec::new()
+                } else {
+                    match_prefix_candidates(&composer.live_text, &chat_suggestions)
+                };
                 if !matches.is_empty() {
                     let caret_x = composer.text_end_x.unwrap_or_else(|| {
                         composer.rect.x + 10.0 + st.ui.measure_text_width(&composer.live_text)
@@ -4573,7 +4608,6 @@ pub fn run_daemon() {
     let initial_mtime = fs::metadata(state_path()).ok().and_then(|m| m.modified().ok());
     let initial_cfg = load_config();
     let initial_cfg_mtime = fs::metadata(config_path()).ok().and_then(|m| m.modified().ok());
-    let initial_recent_accepted = stats::recent_accepted_prompts();
     let initial_stats_mtime = fs::metadata(stats::stats_path())
         .ok()
         .and_then(|m| m.modified().ok());
@@ -4629,7 +4663,6 @@ pub fn run_daemon() {
             state_mtime: initial_mtime,
             user_config: initial_cfg,
             config_mtime: initial_cfg_mtime,
-            recent_accepted: initial_recent_accepted,
             stats_mtime: initial_stats_mtime,
             available_update: initial_available_update,
             update_mtime: initial_update_mtime,
@@ -4802,48 +4835,37 @@ mod tests {
     }
 
     #[test]
-    fn fish_style_prefix_completion_matches_chat_and_history_with_unicode() {
+    fn fish_style_prefix_completion_is_scoped_to_current_turn_with_unicode() {
         let chat = vec![
             "Fix needless_bool in src/worker.rs and push".to_string(),
             "Fammi vedere il diff completo".to_string(),
             "È pronto il rilascio v0.4.0?".to_string(),
         ];
-        let history = vec![
-            "Fix clippy warnings everywhere".to_string(),
-            "Run cargo test and clippy".to_string(),
-            "Fammi vedere il diff completo".to_string(), // duplicate of chat
-        ];
 
-        // 1-char prefix matches current chat suggestions only (not unrelated history)
-        let m1 = match_prefix_candidates("f", &chat, &history);
+        // 1-char prefix matches current chat suggestions only
+        let m1 = match_prefix_candidates("f", &chat);
         assert_eq!(m1.len(), 2);
         assert_eq!(m1[0].suffix, "ix needless_bool in src/worker.rs and push");
-        assert!(!m1[0].from_history);
         assert_eq!(m1[1].suffix, "ammi vedere il diff completo");
 
-        // 3+ char prefix also pulls deduplicated recent accepted history
-        let m2 = match_prefix_candidates("fix ", &chat, &history);
-        assert_eq!(m2.len(), 2);
+        // 4+ char prefix matches current chat suggestions without pulling global history
+        let m2 = match_prefix_candidates("fix ", &chat);
+        assert_eq!(m2.len(), 1);
         assert_eq!(m2[0].suffix, "needless_bool in src/worker.rs and push");
-        assert!(!m2[0].from_history);
-        assert_eq!(m2[1].suffix, "clippy warnings everywhere");
-        assert!(m2[1].from_history);
 
-        // History-only match works at 3+ chars, blocked at 2 chars
-        assert!(match_prefix_candidates("ru", &chat, &history).is_empty());
-        let m3 = match_prefix_candidates("run", &chat, &history);
-        assert_eq!(m3.len(), 1);
-        assert_eq!(m3[0].suffix, " cargo test and clippy");
+        // Empty chat suggestions (dismissed / agent running / missing entry) never emit stale matches
+        assert!(match_prefix_candidates("run cargo", &[]).is_empty());
+        assert!(match_prefix_candidates("run", &chat).is_empty());
 
         // Unicode accented characters slice safely on char boundaries
-        let m_uni = match_prefix_candidates("è pr", &chat, &history);
+        let m_uni = match_prefix_candidates("è pr", &chat);
         assert_eq!(m_uni.len(), 1);
         assert_eq!(m_uni[0].suffix, "onto il rilascio v0.4.0?");
 
         // Full exact match (empty suffix), whitespace-only, and multi-line return empty
-        assert!(match_prefix_candidates("Fammi vedere il diff completo", &chat, &history).is_empty());
-        assert!(match_prefix_candidates("   ", &chat, &history).is_empty());
-        assert!(match_prefix_candidates("fix\nline2", &chat, &history).is_empty());
+        assert!(match_prefix_candidates("Fammi vedere il diff completo", &chat).is_empty());
+        assert!(match_prefix_candidates("   ", &chat).is_empty());
+        assert!(match_prefix_candidates("fix\nline2", &chat).is_empty());
     }
 
     #[test]
@@ -4892,39 +4914,41 @@ mod tests {
     }
 
     #[test]
-    fn smart_inline_strips_lead_ins_and_matches_mid_sentence_keywords() {
+    fn smart_inline_strips_lead_ins_matches_keywords_and_blocks_stopwords() {
         let chat = vec![
-            "Perfetto, fai commit e push su main".to_string(),
-            "Great, now run cargo clippy --all-targets".to_string(),
-            "Apri la cartella Export_Deck_2026 così li guardo".to_string(),
+            "Perfetto, fai commit e push su main per questa release".to_string(),
+            "Great, now run cargo clippy --all-targets with strict checks".to_string(),
+            "Allora verifica questa configurazione prima del rilascio".to_string(),
         ];
-        let history = vec!["Ottimo, aggiorna l'app via Homebrew".to_string()];
 
         // Lead-in stripping on 2+ chars ("Perfetto, " skipped!)
-        let m1 = match_prefix_candidates("fai ", &chat, &history);
+        let m1 = match_prefix_candidates("fai ", &chat);
         assert_eq!(m1.len(), 1);
-        assert_eq!(m1[0].suffix, "commit e push su main");
-        assert!(!m1[0].from_history);
+        assert_eq!(m1[0].suffix, "commit e push su main per questa release");
 
-        // Double lead-in stripping ("Great, " + "now " doesn't break "run"; single strips "Great, ")
+        // Double lead-in stripping
         assert_eq!(
             strip_conversational_lead_in("Perfetto, ora aggiorna Homebrew"),
             Some("aggiorna Homebrew")
         );
 
-        // Word-boundary mid-sentence keyword completion (3+ chars)
-        let m2 = match_prefix_candidates("commit", &chat, &history);
+        // Word-boundary mid-sentence keyword completion (4+ chars, non-stopword)
+        let m2 = match_prefix_candidates("commit", &chat);
         assert_eq!(m2.len(), 1);
-        assert_eq!(m2[0].suffix, " e push su main");
+        assert_eq!(m2[0].suffix, " e push su main per questa release");
 
-        // Mid-word substring MUST NOT falsely trigger ("mmit" is not at a word boundary)
-        assert!(match_prefix_candidates("mmit", &chat, &history).is_empty());
+        let m_clippy = match_prefix_candidates("clippy", &chat);
+        assert_eq!(m_clippy.len(), 1);
+        assert_eq!(m_clippy[0].suffix, " --all-targets with strict checks");
 
-        // Lead-in-stripped history match on 3+ chars ("Ottimo, " skipped!)
-        let m3 = match_prefix_candidates("aggiorna", &chat, &history);
-        assert_eq!(m3.len(), 1);
-        assert_eq!(m3[0].suffix, " l'app via Homebrew");
-        assert!(m3[0].from_history);
+        // Mid-word substring and mid-sentence stopwords MUST NOT falsely trigger
+        assert!(match_prefix_candidates("mmit", &chat).is_empty());
+        assert!(match_prefix_candidates("with", &chat).is_empty());
+        assert!(match_prefix_candidates("questa", &chat).is_empty());
+        assert!(
+            match_prefix_candidates("per", &["Fai commit per questa release".to_string()])
+                .is_empty()
+        );
     }
 
     #[test]

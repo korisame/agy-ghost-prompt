@@ -215,6 +215,116 @@ fn word_set(s: &str) -> HashSet<String> {
         .collect()
 }
 
+const TOPIC_STOPWORDS: &[&str] = &[
+    "perfetto", "ottimo", "allora", "grazie", "bene", "subito", "adesso", "ancora", "prima",
+    "dopo", "anche", "tutto", "tutti", "tutte", "questo", "questa", "questi", "queste", "quello",
+    "quella", "come", "cosa", "dove", "quando", "quindi", "puoi", "fammi", "dimmi", "controlla",
+    "verifica", "mostrami", "guarda", "procedi", "continua", "invia", "manda", "scrivi", "apri",
+    "sistema", "aggiorna", "that", "this", "with", "from", "have", "what", "when", "where",
+    "also", "just", "then", "into", "about", "please", "thanks", "great", "awesome", "sure",
+    "check", "show", "make", "open", "send", "update", "continue", "proceed", "next", "still",
+    "more", "here", "there", "sono", "alla", "dalla", "della", "nella", "sulla", "degli",
+    "delle", "nelle", "sulle", "perché", "perche", "solo", "molto", "poco", "cosi", "così",
+    "fare", "fatto", "dimmi", "vuoi", "possiamo", "dovrei", "vorrei", "se", "non", "per", "con",
+];
+
+const SAFE_OPENERS: &[&str] = &[
+    "Perfetto,",
+    "Ottimo,",
+    "Ok,",
+    "Allora,",
+    "Sì,",
+    "Great,",
+    "Sure,",
+    "Yes,",
+    "Sounds good,",
+];
+
+/// Extracts topic-bearing lowercase tokens (4+ chars, excluding common Italian/English stopwords
+/// and generic conversational/action verbs) so topic overlap checks stay crisp and zero-dependency.
+pub fn content_tokens(text: &str) -> HashSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.chars().count() >= 4 && !TOPIC_STOPWORDS.contains(t))
+        .map(String::from)
+        .collect()
+}
+
+fn prefix5(s: &str) -> String {
+    s.chars().take(5).collect()
+}
+
+/// Returns `true` when `a` and `b` share at least one topic-bearing token (exact match or shared
+/// 5-char stem prefix to handle Italian/English inflections).
+pub fn has_topic_overlap(a: &str, b: &str) -> bool {
+    let ta = content_tokens(a);
+    let tb = content_tokens(b);
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    for x in &ta {
+        if tb.contains(x) {
+            return true;
+        }
+        if x.chars().count() >= 5 {
+            let px = prefix5(x);
+            if tb.iter().any(|y| y.chars().count() >= 5 && prefix5(y) == px) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Builds a topic-free tone/length style rule (zero nouns, entities, filenames, or old topics).
+pub fn format_abstract_style_hint(samples: &[String], lang: &str) -> Option<String> {
+    let matched: Vec<&String> = samples
+        .iter()
+        .filter(|s| {
+            if lang == "other" {
+                true
+            } else {
+                let d = detect_language(s);
+                d == lang || d == "other"
+            }
+        })
+        .collect();
+    if matched.len() < 2 {
+        return None;
+    }
+    let total_words: usize = matched.iter().map(|s| s.split_whitespace().count()).sum();
+    let avg_words = (total_words / matched.len()).clamp(4, 14);
+    let mut opener_counts: Vec<(&str, usize)> = Vec::new();
+    for &opener in SAFE_OPENERS {
+        let op_low = opener.to_lowercase();
+        let count = matched
+            .iter()
+            .filter(|s| s.trim_start().to_lowercase().starts_with(&op_low))
+            .count();
+        if count > 0 {
+            opener_counts.push((opener, count));
+        }
+    }
+    opener_counts.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let top_openers: Vec<String> = opener_counts
+        .into_iter()
+        .take(2)
+        .map(|(op, _)| format!("{:?}", op))
+        .collect();
+    if top_openers.is_empty() {
+        Some(format!(
+            "- User style profile: concise (~{} words), direct tone (never import unrelated topics).\n",
+            avg_words
+        ))
+    } else {
+        Some(format!(
+            "- User style profile: concise (~{} words), direct tone; natural openers occasionally used: {} (use only when natural, never force).\n",
+            avg_words,
+            top_openers.join(", ")
+        ))
+    }
+}
+
 pub fn token_jaccard(a: &str, b: &str) -> f64 {
     let sa = word_set(a);
     let sb = word_set(b);
@@ -399,13 +509,13 @@ impl LearningStore {
         self.prune(now);
     }
 
-    /// Formats a tight, high-signal learning hint block (kept short to protect latency).
+    /// Formats a tight, topic-isolated learning hint block so unrelated earlier topics never leak.
     pub fn format_prompt_lines(
         &self,
         project_key: &str,
         lang: &str,
         fallback_recent_accepted: &[String],
-        other_active_chats: &[String],
+        current_context: &str,
     ) -> String {
         let mut out = String::new();
 
@@ -417,102 +527,85 @@ impl LearningStore {
             d == lang || d == "other"
         };
 
-        let mut anchors: Vec<String> = Vec::new();
+        // 1. Topic-free abstract style profile (word count + safe generic openers only; never quotes unrelated prompts)
+        let mut style_samples: Vec<String> = Vec::new();
         if let Some(proj) = self.by_project.get(project_key) {
-            for item in proj.preferred.iter().rev() {
-                if lang_matches(item) && !anchors.iter().any(|a| a.eq_ignore_ascii_case(item)) {
-                    anchors.push(item.clone());
-                    if anchors.len() >= 3 {
-                        break;
-                    }
-                }
-            }
+            style_samples.extend(proj.preferred.iter().cloned());
         }
-        if anchors.len() < 3 {
-            for item in fallback_recent_accepted.iter().rev() {
-                if lang_matches(item) && !anchors.iter().any(|a| a.eq_ignore_ascii_case(item)) {
-                    anchors.push(item.clone());
-                    if anchors.len() >= 3 {
-                        break;
-                    }
-                }
-            }
-        }
-        if !anchors.is_empty() {
-            let joined = anchors
-                .iter()
-                .map(|s| format!("{:?}", s))
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push_str(&format!(
-                "- Style reference (past prompts this user liked for this project/language; match brevity and directness ONLY, never copy unrelated topics or override the language rule): [{}]\n",
-                joined
-            ));
+        style_samples.extend(fallback_recent_accepted.iter().cloned());
+        if let Some(style_line) = format_abstract_style_hint(&style_samples, lang) {
+            out.push_str(&style_line);
         }
 
-        // Accepted-then-edited lessons teach exact user refinements (highest precision signal)
-        let mut edits: Vec<&EditLesson> = Vec::new();
+        // 2. Only project-local preferred examples that overlap with the CURRENT exchange topic
+        let has_context = !current_context.trim().is_empty();
         if let Some(proj) = self.by_project.get(project_key) {
-            for e in proj.edits.iter().rev() {
-                if lang == "other" || e.lang == lang || e.lang == "other" {
-                    edits.push(e);
-                    if edits.len() >= 2 {
-                        break;
+            if has_context {
+                let mut anchors: Vec<String> = Vec::new();
+                for item in proj.preferred.iter().rev() {
+                    if lang_matches(item)
+                        && has_topic_overlap(item, current_context)
+                        && !anchors.iter().any(|a| a.eq_ignore_ascii_case(item))
+                    {
+                        anchors.push(item.clone());
+                        if anchors.len() >= 2 {
+                            break;
+                        }
                     }
                 }
-            }
-        }
-        if edits.len() < 2 {
-            for e in self.global_edits.iter().rev() {
-                if (lang == "other" || e.lang == lang || e.lang == "other")
-                    && !edits.iter().any(|x| x.actual == e.actual)
-                {
-                    edits.push(e);
-                    if edits.len() >= 2 {
-                        break;
+                if !anchors.is_empty() {
+                    let joined = anchors
+                        .iter()
+                        .map(|s| format!("{:?}", s))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!(
+                        "- Style reference (matching topic in this project; match brevity and directness ONLY): [{}]\n",
+                        joined
+                    ));
+                }
+
+                // Accepted-then-edited lessons ONLY for this project AND overlapping the current topic
+                let mut edits: Vec<&EditLesson> = Vec::new();
+                for e in proj.edits.iter().rev() {
+                    if (lang == "other" || e.lang == lang || e.lang == "other")
+                        && (has_topic_overlap(&e.suggested, current_context)
+                            || has_topic_overlap(&e.actual, current_context))
+                    {
+                        edits.push(e);
+                        if edits.len() >= 2 {
+                            break;
+                        }
                     }
                 }
-            }
-        }
-        if !edits.is_empty() {
-            let pairs = edits
-                .iter()
-                .map(|e| format!("{:?} -> {:?}", e.suggested, e.actual))
-                .collect::<Vec<_>>()
-                .join("; ");
-            out.push_str(&format!(
-                "- Past user edits (how this user tightened accepted suggestions): {}\n",
-                pairs
-            ));
-        }
+                if !edits.is_empty() {
+                    let pairs = edits
+                        .iter()
+                        .map(|e| format!("{:?} -> {:?}", e.suggested, e.actual))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    out.push_str(&format!(
+                        "- Past user edits (matching topic in this project): {}\n",
+                        pairs
+                    ));
+                }
 
-        if let Some(proj) = self.by_project.get(project_key) {
-            let avoided: Vec<String> = proj
-                .avoided
-                .iter()
-                .rev()
-                .take(2)
-                .map(|s| format!("{:?}", s))
-                .collect();
-            if !avoided.is_empty() {
-                out.push_str(&format!(
-                    "- Dismissed phrasings to avoid repeating in this project: [{}]\n",
-                    avoided.join(", ")
-                ));
+                // Dismissed phrasings ONLY when relevant to the current topic
+                let avoided: Vec<String> = proj
+                    .avoided
+                    .iter()
+                    .rev()
+                    .filter(|s| has_topic_overlap(s, current_context))
+                    .take(2)
+                    .map(|s| format!("{:?}", s))
+                    .collect();
+                if !avoided.is_empty() {
+                    out.push_str(&format!(
+                        "- Dismissed phrasings to avoid repeating for this topic: [{}]\n",
+                        avoided.join(", ")
+                    ));
+                }
             }
-        }
-
-        if !other_active_chats.is_empty() {
-            let titles = other_active_chats
-                .iter()
-                .take(3)
-                .map(|s| format!("{:?}", s))
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push_str(&format!(
-                "- Other active chats (background hint ONLY if the current turn explicitly references another project; never inject unrelated topics): [{}]\n",
-                titles
-            ));
         }
 
         out
@@ -560,9 +653,9 @@ pub fn build_prompt_context(
     project_key: &str,
     lang: &str,
     fallback_recent_accepted: &[String],
-    other_active_chats: &[String],
+    current_context: &str,
 ) -> String {
-    load_store().format_prompt_lines(project_key, lang, fallback_recent_accepted, other_active_chats)
+    load_store().format_prompt_lines(project_key, lang, fallback_recent_accepted, current_context)
 }
 
 pub fn summary_snapshot() -> LearningSummary {
@@ -654,14 +747,49 @@ mod tests {
         let lines = st.format_prompt_lines(
             "repo:agy-ghost-prompt",
             "it",
-            &["Run clippy checks now".into()], // English fallback must be filtered out for Italian!
-            &["DesktopApp".into(), "Backend".into()],
+            &["Run clippy checks now".into(), "Perfetto, controlla il sito meteo".into()],
+            "Fai commit del rilascio tag v0.5.0 via Homebrew e controlla i log completi",
         );
+        assert!(lines.contains("User style profile:"));
         assert!(lines.contains("Aggiorna anche Homebrew adesso"));
         assert!(lines.contains("tag v0.5.0"));
         assert!(lines.contains("Vuoi controllare i log completi?"));
-        assert!(lines.contains("\"DesktopApp\""));
         assert!(!lines.contains("Run clippy checks now"));
+        assert!(!lines.contains("meteo"));
+
+        // When the chat pivots to an unrelated topic, ZERO old prompts/edits/avoided leak in
+        let pivoted = st.format_prompt_lines(
+            "repo:agy-ghost-prompt",
+            "it",
+            &["Ok, disdici abbonamento palestra".into(), "Perfetto, invia la fattura PDF".into()],
+            "Quale ristorante giapponese consigli a Firenze stasera?",
+        );
+        assert!(pivoted.contains("User style profile:"));
+        assert!(!pivoted.contains("Homebrew"));
+        assert!(!pivoted.contains("tag v0.5.0"));
+        assert!(!pivoted.contains("log completi"));
+        assert!(!pivoted.contains("palestra"));
+        assert!(!pivoted.contains("fattura"));
+    }
+
+    #[test]
+    fn topic_overlap_uses_content_tokens_and_stems() {
+        assert!(has_topic_overlap(
+            "Controlla i log del rilascio Homebrew",
+            "Aggiornato Homebrew e verificati i log"
+        ));
+        assert!(!has_topic_overlap(
+            "Perfetto, controlla questa cosa subito",
+            "Allora verifica questa cosa adesso"
+        ));
+        assert!(!has_topic_overlap(
+            "Quale vino rosso abbinare alla bistecca?",
+            "Risolto il bug cargo clippy in src/worker.rs"
+        ));
+        assert!(has_topic_overlap(
+            "Configura le notifiche push",
+            "La configurazione notifiche è pronta"
+        ));
     }
 
     #[test]

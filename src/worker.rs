@@ -1,14 +1,13 @@
 use crate::config::load_config;
 use crate::hook::{
     append_log, build_prompt, extract_recent_dialogue, finalize_window_title, next_request_id,
-    parse_suggestions_checked, recent_other_conversation_titles, resolve_agy_bin,
-    resolve_conversation_meta_with_rpc, ParsedSuggestions, TitleResolution, INTERNAL_ENV,
-    SUGGESTIONS_SCHEMA,
+    parse_suggestions_checked, resolve_agy_bin, resolve_conversation_meta_with_rpc,
+    ParsedSuggestions, TitleResolution, INTERNAL_ENV, SUGGESTIONS_SCHEMA,
 };
 use crate::learning;
 use crate::state::{
-    cache_dir, clear_suggestion, is_generic_window_title, now_secs, save_suggestion,
-    SuggestionEntry,
+    cache_dir, clear_stale_turn_for_conversation, clear_suggestion, is_generic_window_title,
+    now_secs, save_suggestion, SuggestionEntry,
 };
 use crate::stats;
 use serde::{Deserialize, Serialize};
@@ -24,7 +23,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const WORKER_POOL_SIZE: usize = 2;
-const MAX_TURNS_PER_SESSION: usize = 12;
+const MAX_TURNS_PER_SESSION: usize = 6;
 /// Warm stream-json turns typically complete in 3-7s (p95 ~13.5s); cold spawns include
 /// Node/`agy` CLI startup + TLS handshake (13-20s) and need a larger first-turn budget.
 const WARM_ASK_TIMEOUT_SECS: u64 = 20;
@@ -648,6 +647,13 @@ fn process_job(slot: usize, warm: &mut Option<WarmAgy>, queue: &SharedQueue, ite
         return;
     };
 
+    // Proactively clear any older-turn entry even if PreInvocation missed or generation later fails
+    let _ = clear_stale_turn_for_conversation(
+        &job.conversation_id,
+        snap.user_turn_count,
+        pre_title.as_deref(),
+    );
+
     if cfg.personalize_style {
         learning::observe_user_reply(
             &job.conversation_id,
@@ -700,6 +706,7 @@ fn process_job(slot: usize, warm: &mut Option<WarmAgy>, queue: &SharedQueue, ite
                         attention_kind,
                         Some(job.transcript_path.clone()),
                     )
+                    .with_turn_count(snap.user_turn_count)
                 }) {
                     let _ = save_suggestion(fast_entry);
                 }
@@ -710,8 +717,12 @@ fn process_job(slot: usize, warm: &mut Option<WarmAgy>, queue: &SharedQueue, ite
     let lang = learning::detect_language(&snap.latest_user_message);
     let learning_context = if cfg.personalize_style {
         let fallback = stats::recent_style_examples(12);
-        let other_chats = recent_other_conversation_titles(&job.conversation_id, 3);
-        learning::build_prompt_context(&project_key, lang, &fallback, &other_chats)
+        learning::build_prompt_context(
+            &project_key,
+            lang,
+            &fallback,
+            &snap.latest_exchange_text,
+        )
     } else {
         String::new()
     };
@@ -872,6 +883,7 @@ fn process_job(slot: usize, warm: &mut Option<WarmAgy>, queue: &SharedQueue, ite
             attention_kind,
             Some(job.transcript_path.clone()),
         )
+        .with_turn_count(snap.user_turn_count)
     }) {
         if let Err(e) = save_suggestion(entry) {
             append_log(&format!("save_suggestion error: {}", e));
@@ -886,11 +898,13 @@ fn process_job(slot: usize, warm: &mut Option<WarmAgy>, queue: &SharedQueue, ite
                 );
             }
             append_log(&format!(
-                "saved {} suggestion(s), {} action(s) [w{} req={}] ({:?}): {:?}",
+                "saved {} suggestion(s), {} action(s) [w{} req={} pivot={} turn={}] ({:?}): {:?}",
                 suggestions.len(),
                 ws.deliverables.len(),
                 slot,
                 req_id,
+                snap.topic_pivoted,
+                snap.user_turn_count,
                 window_title,
                 suggestions
             ));

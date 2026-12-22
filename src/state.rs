@@ -51,6 +51,9 @@ pub struct SuggestionEntry {
     /// Optional source transcript path (enables instant in-place `R` regeneration in Ghost Dock)
     #[serde(default)]
     pub transcript_path: Option<String>,
+    /// Monotonic user turn counter at generation time (prevents stale turns from surviving)
+    #[serde(default)]
+    pub user_turn_count: usize,
     pub conversation_id: String,
     pub window_title: Option<String>,
     pub updated_at: u64,
@@ -90,6 +93,7 @@ impl SuggestionEntry {
             last_assistant_snippet: None,
             attention: None,
             transcript_path: None,
+            user_turn_count: 0,
             conversation_id,
             window_title,
             updated_at,
@@ -109,6 +113,11 @@ impl SuggestionEntry {
         self.transcript_path = transcript_path
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        self
+    }
+
+    pub fn with_turn_count(mut self, user_turn_count: usize) -> Self {
+        self.user_turn_count = user_turn_count;
         self
     }
 
@@ -375,13 +384,31 @@ pub fn title_belongs_to_other_conversation(
     })
 }
 
-pub fn save_suggestion(entry: SuggestionEntry) -> std::io::Result<()> {
-    let mut state = load_state();
-    let now = now_secs();
-    let max_age = load_config().max_age_secs;
+/// Saves `entry` into `state` enforcing monotonic `user_turn_count` per `conversation_id`.
+/// Returns `false` if a strictly newer turn for the same conversation is already stored.
+pub fn save_suggestion_to_state(
+    state: &mut GhostState,
+    entry: SuggestionEntry,
+    now: u64,
+    max_age: u64,
+) -> bool {
     state
         .by_title
         .retain(|_, v| now.saturating_sub(v.updated_at) <= max_age);
+
+    if entry.user_turn_count > 0 && !entry.conversation_id.is_empty() {
+        let newer_in_by_title = state.by_title.values().any(|existing| {
+            existing.conversation_id == entry.conversation_id
+                && existing.user_turn_count > entry.user_turn_count
+        });
+        let newer_in_latest = state.latest.as_ref().is_some_and(|existing| {
+            existing.conversation_id == entry.conversation_id
+                && existing.user_turn_count > entry.user_turn_count
+        });
+        if newer_in_by_title || newer_in_latest {
+            return false;
+        }
+    }
 
     if let Some(ref title) = entry.window_title {
         let key = normalize_title(title);
@@ -407,7 +434,72 @@ pub fn save_suggestion(entry: SuggestionEntry) -> std::io::Result<()> {
     }
 
     state.latest = Some(entry);
+    true
+}
+
+pub fn save_suggestion(entry: SuggestionEntry) -> std::io::Result<()> {
+    let mut state = load_state();
+    let now = now_secs();
+    let max_age = load_config().max_age_secs;
+    if !save_suggestion_to_state(&mut state, entry, now, max_age) {
+        return Ok(());
+    }
     write_state_atomic(&state)
+}
+
+fn is_stale_for_turn(existing: &SuggestionEntry, conversation_id: &str, new_turn_count: usize) -> bool {
+    if conversation_id.is_empty() || existing.conversation_id != conversation_id {
+        return false;
+    }
+    (existing.user_turn_count > 0 && existing.user_turn_count < new_turn_count)
+        || (existing.user_turn_count == 0 && new_turn_count > 1)
+}
+
+/// Clears suggestions belonging to an older turn for `conversation_id`, while preserving
+/// entries from the same turn (so Ghost Dock `R` regeneration stays flicker-free).
+pub fn clear_stale_turn_in_state(
+    state: &mut GhostState,
+    conversation_id: &str,
+    new_turn_count: usize,
+    window_title: Option<&str>,
+) -> bool {
+    let mut removed = false;
+    state.by_title.retain(|k, v| {
+        let stale_conv = is_stale_for_turn(v, conversation_id, new_turn_count);
+        let stale_title = window_title
+            .map(|t| titles_match_window(k, t) && is_stale_for_turn(v, conversation_id, new_turn_count))
+            .unwrap_or(false);
+        if stale_conv || stale_title {
+            removed = true;
+            false
+        } else {
+            true
+        }
+    });
+    if let Some(ref latest) = state.latest {
+        if is_stale_for_turn(latest, conversation_id, new_turn_count) {
+            state.latest = None;
+            removed = true;
+        }
+    }
+    removed
+}
+
+pub fn clear_stale_turn_for_conversation(
+    conversation_id: &str,
+    new_turn_count: usize,
+    window_title: Option<&str>,
+) -> std::io::Result<bool> {
+    if conversation_id.is_empty() || new_turn_count == 0 {
+        return Ok(false);
+    }
+    let mut state = load_state();
+    if clear_stale_turn_in_state(&mut state, conversation_id, new_turn_count, window_title) {
+        write_state_atomic(&state)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 pub fn clear_suggestion(conversation_id: &str, window_title: Option<&str>) -> std::io::Result<()> {
@@ -802,5 +894,52 @@ mod tests {
         assert!(content.contains("entry-039-payload-data"));
         assert!(!content.contains("entry-000-payload-data"));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn enforces_monotonic_user_turn_count_and_clears_stale_turns_only() {
+        let mut st = GhostState::default();
+        let t5 = SuggestionEntry::from_suggestions(
+            vec!["Turn 5 prompt".into()],
+            "conv-long".into(),
+            Some("Long Session".into()),
+            1000,
+        )
+        .unwrap()
+        .with_turn_count(5);
+        assert!(save_suggestion_to_state(&mut st, t5, 1000, MAX_AGE_SECS));
+
+        // Older turn 4 arriving late must be rejected
+        let t4 = SuggestionEntry::from_suggestions(
+            vec!["Stale turn 4 prompt".into()],
+            "conv-long".into(),
+            Some("Long Session".into()),
+            1010,
+        )
+        .unwrap()
+        .with_turn_count(4);
+        assert!(!save_suggestion_to_state(&mut st, t4, 1010, MAX_AGE_SECS));
+        assert_eq!(st.by_title["long session"].text, "Turn 5 prompt");
+
+        // Same-turn R regeneration does NOT clear turn 5
+        assert!(!clear_stale_turn_in_state(&mut st, "conv-long", 5, Some("Long Session")));
+        assert!(st.by_title.contains_key("long session"));
+
+        // Advancing to turn 6 clears stale turn 5 immediately
+        assert!(clear_stale_turn_in_state(&mut st, "conv-long", 6, Some("Long Session")));
+        assert!(!st.by_title.contains_key("long session"));
+        assert!(st.latest.is_none());
+
+        // Legacy turn=0 entry is also cleared when conversation is past turn 1
+        let legacy = SuggestionEntry::from_suggestions(
+            vec!["Legacy prompt".into()],
+            "conv-legacy".into(),
+            Some("Legacy Chat".into()),
+            1000,
+        )
+        .unwrap();
+        assert!(save_suggestion_to_state(&mut st, legacy, 1000, MAX_AGE_SECS));
+        assert!(clear_stale_turn_in_state(&mut st, "conv-legacy", 3, Some("Legacy Chat")));
+        assert!(!st.by_title.contains_key("legacy chat"));
     }
 }
