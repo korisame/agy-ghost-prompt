@@ -2,6 +2,17 @@
 
 All notable changes to `agy-ghost-prompt` are documented here.
 
+## [v0.6.5] - 2026-12-25
+
+### Improvements
+- **Universal language-agnostic Accessibility detection (`src/ax.rs`, `src/state.rs`, `src/overlay.rs`, `src/dock.rs`, `src/hook.rs`, `src/main.rs`)**: replaced primary reliance on localized Accessibility strings with structural DOM class, `AXURL`, and geometry detection so `agy-ghost-prompt` works in any Antigravity UI language.
+  - Reads Antigravity's main `AXWebArea` `AXURL` via CoreFoundation (`CFURLGetString`) to identify the shell webview, detect new-conversation views regardless of locale, and extract the exact active `conversation_id` without SQLite title lookup.
+  - Detects the running-agent stop button via `agy-stop-button` DOM class first (with `(⌃C)` and localized labels as fallbacks).
+  - Classifies the sidebar landmark via `bg-sidebar` and rejects conversation turn rails via `group/rail`, `pointer-events-none`, and geometry.
+  - Matches sidebar chat links by exact `AXURL` `/c/<conversation_id>` first, skipping non-chat links (`/`, `/customizations`, `/view/...`) and icon action buttons (`agy-button-icon`, `agy-button-icon-sm`, `agy-button-icon-lg`) in every language.
+  - Falls back to locating the leftmost top-left `agy-button-icon-lg` header button when the sidebar toggle label is in an unlisted locale.
+  - Wires `ActiveWindowInfo` and `conversation_id` through `state.rs`, `overlay.rs`, `dock.rs`, `hook.rs`, and `status` output while keeping `agy-ghost-prompt test` and existing localized fallbacks intact.
+
 ## [v0.6.4] - 2026-12-25
 
 ### Bug Fixes

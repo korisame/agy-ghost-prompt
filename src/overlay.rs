@@ -3831,13 +3831,31 @@ fn refresh_overlay_inner(
         }
 
         let dark = detect_dark_mode(mtm);
-        let fallback_cid = resolve_fallback_conv_id(st, &composer.window_title);
-        let entry_opt = pick_suggestion_with_fallback(
-            &st.ghost_state,
-            &composer.window_title,
-            fallback_cid.as_deref(),
-        )
-        .cloned();
+        let entry_opt = if let Some(ref active_cid) = composer.conversation_id {
+            crate::state::pick_suggestion_for_window(
+                &st.ghost_state,
+                &composer.window_title,
+                Some(active_cid.as_str()),
+                composer.is_new_conversation,
+            )
+            .cloned()
+        } else if composer.is_new_conversation {
+            crate::state::pick_suggestion_for_window(
+                &st.ghost_state,
+                &composer.window_title,
+                None,
+                true,
+            )
+            .cloned()
+        } else {
+            let fallback_cid = resolve_fallback_conv_id(st, &composer.window_title);
+            pick_suggestion_with_fallback(
+                &st.ghost_state,
+                &composer.window_title,
+                fallback_cid.as_deref(),
+            )
+            .cloned()
+        };
 
         // Sync Direct Action Chip (even for 0ms deliverable-only entries while `agy` thinks!)
         let chip_opt = if st.user_config.direct_action_chip && !st.dock_ui.visible {

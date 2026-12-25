@@ -1318,13 +1318,24 @@ pub fn finalize_window_title(
         }
     }
 
-    let Some(active_title) = ax::get_active_window_title() else {
+    let Some(active_info) = ax::get_active_window_info() else {
         return TitleResolution::UnsafeToSave;
     };
-    if is_generic_window_title(&active_title) {
+    if active_info.is_new_conversation || is_generic_window_title(&active_info.title) {
         return TitleResolution::UntitledActive;
     }
+    if let Some(ref active_cid) = active_info.conversation_id {
+        if active_cid == conversation_id {
+            return TitleResolution::Matched(active_info.title);
+        }
+        append_log(&format!(
+            "refused foreign active window {:?} (conv={}) for conversation {}",
+            active_info.title, active_cid, conversation_id
+        ));
+        return TitleResolution::UnsafeToSave;
+    }
 
+    let active_title = active_info.title;
     let owned_by_other = title_belongs_to_other_conversation(&state, &active_title, conversation_id)
         || conversation_summaries_db_path()
             .map(|db| sqlite_title_belongs_to_other_conversation(&db, &active_title, conversation_id))

@@ -653,6 +653,63 @@ pub fn pick_suggestion_by_conversation_id_at_with_age<'a>(
     }
 }
 
+/// Locale-agnostic lookup using Antigravity's `AXURL` metadata (`conversation_id` and
+/// `is_new_conversation`) when available, falling back safely to title matching.
+pub fn pick_suggestion_for_window<'a>(
+    state: &'a GhostState,
+    window_title: &str,
+    active_conv_id: Option<&str>,
+    is_new_conversation: bool,
+) -> Option<&'a SuggestionEntry> {
+    pick_suggestion_for_window_at_with_age(
+        state,
+        window_title,
+        active_conv_id,
+        is_new_conversation,
+        now_secs(),
+        load_config().max_age_secs,
+    )
+}
+
+pub fn pick_suggestion_for_window_at_with_age<'a>(
+    state: &'a GhostState,
+    window_title: &str,
+    active_conv_id: Option<&str>,
+    is_new_conversation: bool,
+    now: u64,
+    max_age: u64,
+) -> Option<&'a SuggestionEntry> {
+    if let Some(cid) = active_conv_id.filter(|c| !c.is_empty()) {
+        if let Some(entry) = pick_suggestion_by_conversation_id_at_with_age(state, cid, now, max_age)
+        {
+            return Some(entry);
+        }
+        return pick_suggestion_at_with_age(state, window_title, now, max_age).filter(|entry| {
+            entry.conversation_id.is_empty()
+                || entry.conversation_id == "test"
+                || entry.conversation_id == cid
+        });
+    }
+
+    if is_new_conversation {
+        if let Some(ref latest) = state.latest {
+            let latest_is_untitled = latest
+                .window_title
+                .as_deref()
+                .map(is_generic_window_title)
+                .unwrap_or(true);
+            if latest.has_suggestions()
+                && now.saturating_sub(latest.updated_at) <= 60
+                && latest_is_untitled
+            {
+                return Some(latest);
+            }
+        }
+    }
+
+    pick_suggestion_at_with_age(state, window_title, now, max_age)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -970,5 +1027,98 @@ mod tests {
         st.by_title.insert("sample chat".into(), entry.clone());
         st.latest = Some(entry);
         assert!(pick_suggestion_at(&st, "Nuova conversazione", 5010).is_none());
+    }
+
+    #[test]
+    fn picks_suggestion_by_active_url_conv_id_and_unlisted_new_chat_locale() {
+        let mut st = GhostState::default();
+        let renamed = SuggestionEntry::from_suggestions(
+            vec!["Deploy canary".into()],
+            "conv-renamed-uuid".into(),
+            Some("Old English Title".into()),
+            5000,
+        )
+        .unwrap();
+        st.by_title.insert("old english title".into(), renamed);
+
+        // Matches renamed chat with zero title overlap when AXURL gives conversation_id
+        assert_eq!(
+            pick_suggestion_for_window_at_with_age(
+                &st,
+                "全く別のタイトル - Antigravity",
+                Some("conv-renamed-uuid"),
+                false,
+                5010,
+                MAX_AGE_SECS
+            )
+            .map(|e| e.text.as_str()),
+            Some("Deploy canary")
+        );
+
+        // Never leaks another chat's title entry when active_conv_id differs
+        assert!(pick_suggestion_for_window_at_with_age(
+            &st,
+            "Old English Title - Antigravity",
+            Some("conv-different-uuid"),
+            false,
+            5010,
+            MAX_AGE_SECS
+        )
+        .is_none());
+
+        // Still allows synthetic `test` suggestion written by `agy-ghost-prompt test`
+        let test_entry = SuggestionEntry::from_suggestions(
+            vec!["Test ghost prompt".into()],
+            "test".into(),
+            Some("Active Window".into()),
+            5005,
+        )
+        .unwrap();
+        st.by_title.insert("active window".into(), test_entry);
+        assert_eq!(
+            pick_suggestion_for_window_at_with_age(
+                &st,
+                "Active Window - Antigravity",
+                Some("conv-different-uuid"),
+                false,
+                5010,
+                MAX_AGE_SECS
+            )
+            .map(|e| e.text.as_str()),
+            Some("Test ghost prompt")
+        );
+
+        // Matches untitled `latest` within 60s when is_new_conversation=true in any unlisted locale
+        let untitled = SuggestionEntry::from_suggestions(
+            vec!["Follow up on new chat".into()],
+            "conv-new-1".into(),
+            None,
+            5000,
+        )
+        .unwrap();
+        st.latest = Some(untitled);
+        for title in [
+            "新しい会話 - Antigravity",
+            "Nowa rozmowa - Antigravity",
+            "Yeni sohbet - Antigravity",
+        ] {
+            assert_eq!(
+                pick_suggestion_for_window_at_with_age(&st, title, None, true, 5020, MAX_AGE_SECS)
+                    .map(|e| e.text.as_str()),
+                Some("Follow up on new chat"),
+                "title={}",
+                title
+            );
+        }
+        // Expired untitled latest (>60s) is not shown
+        assert!(pick_suggestion_for_window_at_with_age(
+            &st,
+            "新しい会話 - Antigravity",
+            None,
+            true,
+            5100,
+            MAX_AGE_SECS
+        )
+        .is_none());
     }
 }

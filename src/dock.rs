@@ -2483,7 +2483,16 @@ fn short_title(title: &str) -> String {
     }
 }
 
-fn window_matches_item(raw_window_title: &str, item: &DockItem) -> bool {
+fn window_matches_item(
+    raw_window_title: &str,
+    active_conv_id: Option<&str>,
+    item: &DockItem,
+) -> bool {
+    if !item.conversation_id.is_empty() {
+        if let Some(cid) = active_conv_id.filter(|c| !c.is_empty()) {
+            return cid == item.conversation_id;
+        }
+    }
     let disp_norm = normalize_title(&item.display_title);
     if !disp_norm.is_empty() && titles_match_window(&disp_norm, raw_window_title) {
         return true;
@@ -2553,21 +2562,23 @@ pub fn execute_dock_action(item: DockItem, mode: DockExecuteMode) {
         let _ = ax::activate_antigravity(pid);
         std::thread::sleep(Duration::from_millis(85));
 
-        let active_title = ax::get_active_window_title();
-        let already_on_chat = active_title
-            .as_deref()
-            .map(|t| window_matches_item(t, &item))
+        let active_info = ax::get_active_window_info();
+        let active_title = active_info.as_ref().map(|i| i.title.clone());
+        let already_on_chat = active_info
+            .as_ref()
+            .map(|i| window_matches_item(&i.title, i.conversation_id.as_deref(), &item))
             .unwrap_or(false);
 
+        let target_cid = (!item.conversation_id.is_empty()).then_some(item.conversation_id.as_str());
         let mut auto_expanded_pid: Option<i32> = None;
         let mut fallback_link_rect: Option<ax::Rect> = None;
         let switch_started_at = Instant::now();
         if !already_on_chat {
-            let mut res = ax::switch_to_chat_by_title_detailed(pid, &item.display_title);
+            let mut res = ax::switch_to_chat_detailed(pid, target_cid, &item.display_title);
             if !res.switched {
                 if let Some(saved) = item.saved_title.as_deref() {
                     if normalize_title(saved) != normalize_title(&item.display_title) {
-                        res = ax::switch_to_chat_by_title_detailed(pid, saved);
+                        res = ax::switch_to_chat_detailed(pid, target_cid, saved);
                     }
                 }
             }
@@ -2590,8 +2601,8 @@ pub fn execute_dock_action(item: DockItem, mode: DockExecuteMode) {
         if mode == DockExecuteMode::FocusOnly {
             if let Some(rect) = fallback_link_rect {
                 std::thread::sleep(Duration::from_millis(320));
-                let landed = ax::get_active_window_title()
-                    .map(|t| window_matches_item(&t, &item))
+                let landed = ax::get_active_window_info()
+                    .map(|i| window_matches_item(&i.title, i.conversation_id.as_deref(), &item))
                     .unwrap_or(false);
                 if !landed {
                     ax::click_rect_center_and_restore(rect);
@@ -2626,10 +2637,15 @@ pub fn execute_dock_action(item: DockItem, mode: DockExecuteMode) {
         let mut matched_non_empty_since: Option<Instant> = None;
         loop {
             if let Some(composer) = ax::inspect_composer(pid) {
-                let title_ok = window_matches_item(&composer.window_title, &item);
+                let title_ok = window_matches_item(
+                    &composer.window_title,
+                    composer.conversation_id.as_deref(),
+                    &item,
+                );
                 last_state = format!(
-                    "title={:?} match={} empty={} running={} focused={}",
+                    "title={:?} conv={:?} match={} empty={} running={} focused={}",
                     composer.window_title,
+                    composer.conversation_id,
                     title_ok,
                     composer.is_empty,
                     composer.is_agent_running,
@@ -2694,8 +2710,8 @@ pub fn execute_dock_action(item: DockItem, mode: DockExecuteMode) {
             }
             if switch_started_at.elapsed() >= Duration::from_millis(420) {
                 if let Some(rect) = fallback_link_rect.as_ref().copied() {
-                    let landed = ax::get_active_window_title()
-                        .map(|t| window_matches_item(&t, &item))
+                    let landed = ax::get_active_window_info()
+                        .map(|i| window_matches_item(&i.title, i.conversation_id.as_deref(), &item))
                         .unwrap_or(false);
                     fallback_link_rect = None;
                     if !landed {

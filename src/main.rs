@@ -67,8 +67,10 @@ fn run_status() {
         std::thread::sleep(std::time::Duration::from_millis(100));
         if let Some(c) = ax::inspect_composer(pid) {
             println!(
-                "Composer: title={:?} rect=({:.1},{:.1},{:.1},{:.1}) empty={} caret_end={} text_end_x={:?} focused={} running={}",
+                "Composer: title={:?} conv={:?} new_chat={} rect=({:.1},{:.1},{:.1},{:.1}) empty={} caret_end={} text_end_x={:?} focused={} running={}",
                 c.window_title,
+                c.conversation_id,
+                c.is_new_conversation,
                 c.rect.x,
                 c.rect.y,
                 c.rect.w,
@@ -79,21 +81,37 @@ fn run_status() {
                 c.is_focused,
                 c.is_agent_running
             );
-            if let Some(entry) = state::pick_suggestion(&st, &c.window_title) {
-                println!(
-                    "Matched suggestion (by title): {:?} (conv={})",
-                    entry.text, entry.conversation_id
-                );
-            } else if let Ok(Some(cid)) =
-                hook::resolve_conversation_id_for_window_title(&c.window_title)
-            {
-                if let Some(entry) = state::pick_suggestion_by_conversation_id(&st, &cid) {
-                    println!(
-                        "Matched suggestion (by renamed conversation_id): {:?} (conv={}, saved_title={:?})",
-                        entry.text, entry.conversation_id, entry.window_title
-                    );
+            if let Some(entry) = state::pick_suggestion_for_window(
+                &st,
+                &c.window_title,
+                c.conversation_id.as_deref(),
+                c.is_new_conversation,
+            ) {
+                let via = if c.conversation_id.is_some()
+                    && c.conversation_id.as_deref() == Some(entry.conversation_id.as_str())
+                {
+                    "by AXURL conversation_id"
                 } else {
-                    println!("Matched suggestion: none (conv={})", cid);
+                    "by title"
+                };
+                println!(
+                    "Matched suggestion ({}): {:?} (conv={})",
+                    via, entry.text, entry.conversation_id
+                );
+            } else if c.conversation_id.is_none() {
+                if let Ok(Some(cid)) =
+                    hook::resolve_conversation_id_for_window_title(&c.window_title)
+                {
+                    if let Some(entry) = state::pick_suggestion_by_conversation_id(&st, &cid) {
+                        println!(
+                            "Matched suggestion (by renamed conversation_id): {:?} (conv={}, saved_title={:?})",
+                            entry.text, entry.conversation_id, entry.window_title
+                        );
+                    } else {
+                        println!("Matched suggestion: none (conv={})", cid);
+                    }
+                } else {
+                    println!("Matched suggestion: none");
                 }
             } else {
                 println!("Matched suggestion: none");

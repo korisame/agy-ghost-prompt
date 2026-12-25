@@ -105,6 +105,8 @@ extern "C" {
     fn CFArrayGetTypeID() -> usize;
     fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
     fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> CFTypeRef;
+    fn CFURLGetTypeID() -> usize;
+    fn CFURLGetString(an_url: CFTypeRef) -> CFStringRef;
     fn CFRelease(cf: CFTypeRef);
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     static kCFRunLoopCommonModes: CFStringRef;
@@ -237,8 +239,17 @@ pub struct Rect {
     pub h: f64,
 }
 
+#[derive(Debug, Clone)]
+pub struct ActiveWindowInfo {
+    pub title: String,
+    pub conversation_id: Option<String>,
+    pub is_new_conversation: bool,
+}
+
 pub struct ComposerInfo {
     pub window_title: String,
+    pub conversation_id: Option<String>,
+    pub is_new_conversation: bool,
     pub rect: Rect,
     pub live_text: String,
     pub is_empty: bool,
@@ -295,6 +306,23 @@ fn get_attr(el: AXUIElementRef, name: &str) -> Option<CFTypeRef> {
 fn get_str_attr(el: AXUIElementRef, name: &str) -> Option<String> {
     let v = get_attr(el, name)?;
     let s = cf_to_string(v);
+    unsafe { CFRelease(v) };
+    s
+}
+
+fn get_url_attr(el: AXUIElementRef) -> Option<String> {
+    let v = get_attr(el, "AXURL")?;
+    let s = unsafe {
+        let tid = CFGetTypeID(v);
+        if tid == CFURLGetTypeID() {
+            // CFURLGetString follows the Get Rule: do not CFRelease the returned CFStringRef.
+            cf_to_string(CFURLGetString(v))
+        } else if tid == CFStringGetTypeID() {
+            cf_to_string(v)
+        } else {
+            None
+        }
+    };
     unsafe { CFRelease(v) };
     s
 }
@@ -497,6 +525,61 @@ pub struct SwitchResult {
     pub link_rect: Option<Rect>,
 }
 
+fn is_antigravity_shell_url(url: &str) -> bool {
+    let u = url.trim();
+    if u.len() < "http://localhost:".len() {
+        return false;
+    }
+    let lower = u.to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1:") || lower.starts_with("http://localhost:")
+}
+
+fn url_path(url: &str) -> Option<&str> {
+    let u = url.trim();
+    let without_query = u.split(['?', '#']).next().unwrap_or(u);
+    let after_scheme = without_query.split("://").nth(1)?;
+    match after_scheme.find('/') {
+        Some(idx) => Some(&after_scheme[idx..]),
+        None => Some("/"),
+    }
+}
+
+fn extract_conversation_id_from_url(url: &str) -> Option<String> {
+    if !is_antigravity_shell_url(url) {
+        return None;
+    }
+    let path = url_path(url)?;
+    let rest = path.strip_prefix("/c/")?;
+    let id = rest.trim_end_matches('/');
+    if id.len() >= 8
+        && !id.contains('/')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_new_conversation_url(url: &str) -> bool {
+    if !is_antigravity_shell_url(url) {
+        return false;
+    }
+    matches!(url_path(url), Some("") | Some("/"))
+}
+
+fn is_antigravity_web_area(url: Option<&str>, title: &str) -> bool {
+    if let Some(u) = url {
+        let trimmed = u.trim();
+        if !trimmed.is_empty() {
+            return is_antigravity_shell_url(trimmed);
+        }
+    }
+    is_antigravity_web_area_title(title)
+}
+
 fn is_antigravity_web_area_title(title: &str) -> bool {
     let t = title.trim();
     if t.is_empty() {
@@ -569,6 +652,13 @@ fn is_toggle_sidebar_button(desc: &str) -> bool {
     )
 }
 
+fn is_cancel_generation_button_match(dom_classes: &[String], desc: &str) -> bool {
+    if dom_classes.iter().any(|c| c.trim() == "agy-stop-button") {
+        return true;
+    }
+    is_cancel_generation_button(desc)
+}
+
 fn is_cancel_generation_button(desc: &str) -> bool {
     let trimmed = desc.trim();
     if trimmed.is_empty() {
@@ -638,6 +728,102 @@ fn is_non_sidebar_landmark(desc: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarNavMatch {
+    Preferred,
+    Fallback,
+    Ignore,
+}
+
+fn classify_sidebar_nav(dom_classes: &[String], desc: &str, rect: Option<Rect>) -> SidebarNavMatch {
+    if dom_classes.iter().any(|c| c.trim() == "bg-sidebar") {
+        return SidebarNavMatch::Preferred;
+    }
+    if dom_classes.iter().any(|c| {
+        let t = c.trim();
+        t == "group/rail" || t == "pointer-events-none"
+    }) {
+        return SidebarNavMatch::Ignore;
+    }
+    if is_sidebar_landmark(desc) {
+        return SidebarNavMatch::Preferred;
+    }
+    if is_non_sidebar_landmark(desc) {
+        return SidebarNavMatch::Ignore;
+    }
+    if rect.is_some_and(|r| r.w < 120.0 || r.h < 120.0) {
+        return SidebarNavMatch::Ignore;
+    }
+    SidebarNavMatch::Fallback
+}
+
+fn is_top_left_sidebar_toggle_candidate(
+    dom_classes: &[String],
+    btn_rect: Rect,
+    win_rect: Rect,
+) -> bool {
+    let has_icon_lg = dom_classes.iter().any(|c| c.trim() == "agy-button-icon-lg");
+    if !has_icon_lg {
+        return false;
+    }
+    btn_rect.w >= 16.0
+        && btn_rect.w <= 44.0
+        && btn_rect.h >= 16.0
+        && btn_rect.h <= 44.0
+        && btn_rect.y >= win_rect.y
+        && btn_rect.y <= win_rect.y + 64.0
+        && btn_rect.x >= win_rect.x + 60.0
+        && btn_rect.x <= win_rect.x + 150.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarLinkMatch {
+    ExactConversationId,
+    TitleMatch,
+    Skip,
+}
+
+fn classify_sidebar_candidate(
+    role: &str,
+    url: Option<&str>,
+    dom_classes: &[String],
+    candidate_label: &str,
+    target_conv_id: Option<&str>,
+    target_norm: &str,
+) -> SidebarLinkMatch {
+    if role != "AXLink" && role != "AXButton" {
+        return SidebarLinkMatch::Skip;
+    }
+    if role == "AXLink" {
+        if let Some(u) = url {
+            if let Some(cid) = extract_conversation_id_from_url(u) {
+                if target_conv_id.is_some_and(|t| !t.is_empty() && t == cid) {
+                    return SidebarLinkMatch::ExactConversationId;
+                }
+            } else if is_antigravity_shell_url(u) {
+                return SidebarLinkMatch::Skip;
+            }
+        }
+    }
+    if role == "AXButton"
+        && dom_classes.iter().any(|c| {
+            matches!(
+                c.trim(),
+                "agy-button-icon" | "agy-button-icon-sm" | "agy-button-icon-lg"
+            )
+        })
+    {
+        return SidebarLinkMatch::Skip;
+    }
+    if !target_norm.is_empty()
+        && !is_ignored_sidebar_button(candidate_label)
+        && sidebar_title_matches(candidate_label, target_norm)
+    {
+        return SidebarLinkMatch::TitleMatch;
+    }
+    SidebarLinkMatch::Skip
+}
+
 /// Locates Antigravity's main shell `AXWebArea` inside `win`, skipping embedded third-party
 /// browser preview `AXWebArea`s (whose DOM trees otherwise shadow Antigravity's sidebar and inputs).
 fn find_antigravity_web_area(
@@ -652,11 +838,12 @@ fn find_antigravity_web_area(
     *visited += 1;
     let role = get_str_attr(el, "AXRole").unwrap_or_default();
     if role == "AXWebArea" {
+        let url = get_url_attr(el);
         let title = get_str_attr(el, "AXTitle").unwrap_or_default();
-        if is_antigravity_web_area_title(&title) {
+        if is_antigravity_web_area(url.as_deref(), &title) {
             return Some(OwnedAX::retain(el));
         }
-        // Never descend into foreign browser preview webviews
+        // Never descend into foreign browser preview webviews or data: preload frames
         return None;
     }
     if let Some(ch) = get_attr(el, "AXChildren") {
@@ -730,20 +917,22 @@ fn collect_sidebar_navs(
     *visited += 1;
     let role = get_str_attr(el, "AXRole").unwrap_or_default();
     if !is_root && role == "AXWebArea" {
+        let url = get_url_attr(el);
         let title = get_str_attr(el, "AXTitle").unwrap_or_default();
-        if !title.is_empty() && !is_antigravity_web_area_title(&title) {
+        if (url.is_some() || !title.is_empty()) && !is_antigravity_web_area(url.as_deref(), &title)
+        {
             return;
         }
     }
     if let Some(sub) = get_str_attr(el, "AXSubrole") {
         if sub == "AXLandmarkNavigation" {
+            let dom_classes = get_str_list_attr(el, "AXDOMClassList");
             let desc = get_str_attr(el, "AXDescription").unwrap_or_default();
-            if is_sidebar_landmark(&desc) {
-                preferred.push(OwnedAX::retain(el));
-            } else if !is_non_sidebar_landmark(&desc)
-                && !get_rect(el).is_some_and(|r| r.w < 120.0 || r.h < 120.0)
-            {
-                fallback.push(OwnedAX::retain(el));
+            let rect = get_rect(el);
+            match classify_sidebar_nav(&dom_classes, &desc, rect) {
+                SidebarNavMatch::Preferred => preferred.push(OwnedAX::retain(el)),
+                SidebarNavMatch::Fallback => fallback.push(OwnedAX::retain(el)),
+                SidebarNavMatch::Ignore => {}
             }
             return;
         }
@@ -769,12 +958,14 @@ fn collect_sidebar_navs(
     }
 }
 
-fn find_toggle_sidebar_button(
+fn find_toggle_sidebar_button_walk(
     el: AXUIElementRef,
     is_root: bool,
+    win_rect: Option<Rect>,
     depth: usize,
     visited: &mut usize,
     deadline: Instant,
+    fallback: &mut Option<(f64, OwnedAX)>,
 ) -> Option<OwnedAX> {
     if depth > 28 || *visited > 2000 || Instant::now() >= deadline {
         return None;
@@ -782,8 +973,10 @@ fn find_toggle_sidebar_button(
     *visited += 1;
     let role = get_str_attr(el, "AXRole").unwrap_or_default();
     if !is_root && role == "AXWebArea" {
+        let url = get_url_attr(el);
         let title = get_str_attr(el, "AXTitle").unwrap_or_default();
-        if !title.is_empty() && !is_antigravity_web_area_title(&title) {
+        if (url.is_some() || !title.is_empty()) && !is_antigravity_web_area(url.as_deref(), &title)
+        {
             return None;
         }
     }
@@ -791,6 +984,22 @@ fn find_toggle_sidebar_button(
         let desc = get_str_attr(el, "AXDescription").unwrap_or_default();
         if is_toggle_sidebar_button(&desc) {
             return Some(OwnedAX::retain(el));
+        }
+        if let Some(wr) = win_rect {
+            let dom_classes = get_str_list_attr(el, "AXDOMClassList");
+            if dom_classes.iter().any(|c| c.trim() == "agy-button-icon-lg") {
+                if let Some(br) = get_rect(el) {
+                    if is_top_left_sidebar_toggle_candidate(&dom_classes, br, wr) {
+                        let replace = fallback
+                            .as_ref()
+                            .map(|(best_x, _)| br.x < *best_x)
+                            .unwrap_or(true);
+                        if replace {
+                            *fallback = Some((br.x, OwnedAX::retain(el)));
+                        }
+                    }
+                }
+            }
         }
     }
     if let Some(ch) = get_attr(el, "AXChildren") {
@@ -802,7 +1011,15 @@ fn find_toggle_sidebar_button(
             let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
             if !c.is_null() {
                 unsafe { CFRetain(c) };
-                let found = find_toggle_sidebar_button(c, false, depth + 1, visited, deadline);
+                let found = find_toggle_sidebar_button_walk(
+                    c,
+                    false,
+                    win_rect,
+                    depth + 1,
+                    visited,
+                    deadline,
+                    fallback,
+                );
                 unsafe { CFRelease(c) };
                 if found.is_some() {
                     unsafe { CFRelease(ch) };
@@ -815,6 +1032,18 @@ fn find_toggle_sidebar_button(
     None
 }
 
+fn find_toggle_sidebar_button(
+    el: AXUIElementRef,
+    win_rect: Option<Rect>,
+    visited: &mut usize,
+    deadline: Instant,
+) -> Option<OwnedAX> {
+    let mut fallback: Option<(f64, OwnedAX)> = None;
+    let exact =
+        find_toggle_sidebar_button_walk(el, true, win_rect, 0, visited, deadline, &mut fallback);
+    exact.or_else(|| fallback.map(|(_, el)| el))
+}
+
 fn sidebar_title_matches(candidate_raw: &str, target_norm: &str) -> bool {
     let cand_norm = normalize_title(candidate_raw);
     if cand_norm.is_empty() || target_norm.is_empty() {
@@ -823,12 +1052,14 @@ fn sidebar_title_matches(candidate_raw: &str, target_norm: &str) -> bool {
     titles_match(&cand_norm, target_norm) || titles_match_window(target_norm, candidate_raw)
 }
 
-fn find_sidebar_chat_link(
+fn find_sidebar_chat_link_walk(
     el: AXUIElementRef,
+    target_conv_id: Option<&str>,
     target_norm: &str,
     depth: usize,
     visited: &mut usize,
     deadline: Instant,
+    title_fallback: &mut Option<OwnedAX>,
 ) -> Option<OwnedAX> {
     if depth > 20 || *visited > 4000 || Instant::now() >= deadline {
         return None;
@@ -836,15 +1067,54 @@ fn find_sidebar_chat_link(
     *visited += 1;
     let role = get_str_attr(el, "AXRole").unwrap_or_default();
     if role == "AXLink" || role == "AXButton" {
-        let desc = get_str_attr(el, "AXDescription").unwrap_or_default();
-        let title = get_str_attr(el, "AXTitle").unwrap_or_default();
-        let mut cand = if !desc.trim().is_empty() { desc } else { title };
-        if cand.trim().is_empty() && role == "AXLink" {
-            let mut tv = 0usize;
-            collect_static_text(el, 0, &mut tv, deadline, &mut cand);
-        }
-        if !is_ignored_sidebar_button(&cand) && sidebar_title_matches(&cand, target_norm) {
+        let url = if role == "AXLink" {
+            get_url_attr(el)
+        } else {
+            None
+        };
+        let dom_classes = if role == "AXButton" {
+            get_str_list_attr(el, "AXDOMClassList")
+        } else {
+            Vec::new()
+        };
+        let url_cid = url.as_deref().and_then(extract_conversation_id_from_url);
+        let is_exact_url = target_conv_id.is_some_and(|t| !t.is_empty() && url_cid.as_deref() == Some(t));
+        if is_exact_url {
             return Some(OwnedAX::retain(el));
+        }
+        let non_chat_link = role == "AXLink"
+            && url
+                .as_deref()
+                .is_some_and(|u| is_antigravity_shell_url(u) && url_cid.is_none());
+        let icon_button = role == "AXButton"
+            && dom_classes.iter().any(|c| {
+                matches!(
+                    c.trim(),
+                    "agy-button-icon" | "agy-button-icon-sm" | "agy-button-icon-lg"
+                )
+            });
+        if !non_chat_link && !icon_button && title_fallback.is_none() && !target_norm.is_empty() {
+            let desc = get_str_attr(el, "AXDescription").unwrap_or_default();
+            let title = get_str_attr(el, "AXTitle").unwrap_or_default();
+            let mut cand = if !desc.trim().is_empty() { desc } else { title };
+            if cand.trim().is_empty() && role == "AXLink" {
+                let mut tv = 0usize;
+                collect_static_text(el, 0, &mut tv, deadline, &mut cand);
+            }
+            match classify_sidebar_candidate(
+                &role,
+                url.as_deref(),
+                &dom_classes,
+                &cand,
+                target_conv_id,
+                target_norm,
+            ) {
+                SidebarLinkMatch::ExactConversationId => return Some(OwnedAX::retain(el)),
+                SidebarLinkMatch::TitleMatch => {
+                    *title_fallback = Some(OwnedAX::retain(el));
+                }
+                SidebarLinkMatch::Skip => {}
+            }
         }
     }
     if let Some(ch) = get_attr(el, "AXChildren") {
@@ -856,7 +1126,15 @@ fn find_sidebar_chat_link(
             let c = unsafe { CFArrayGetValueAtIndex(ch, i) };
             if !c.is_null() {
                 unsafe { CFRetain(c) };
-                let found = find_sidebar_chat_link(c, target_norm, depth + 1, visited, deadline);
+                let found = find_sidebar_chat_link_walk(
+                    c,
+                    target_conv_id,
+                    target_norm,
+                    depth + 1,
+                    visited,
+                    deadline,
+                    title_fallback,
+                );
                 unsafe { CFRelease(c) };
                 if found.is_some() {
                     unsafe { CFRelease(ch) };
@@ -867,6 +1145,26 @@ fn find_sidebar_chat_link(
         unsafe { CFRelease(ch) };
     }
     None
+}
+
+fn find_sidebar_chat_link(
+    el: AXUIElementRef,
+    target_conv_id: Option<&str>,
+    target_norm: &str,
+    visited: &mut usize,
+    deadline: Instant,
+) -> Option<OwnedAX> {
+    let mut title_fallback: Option<OwnedAX> = None;
+    let exact = find_sidebar_chat_link_walk(
+        el,
+        target_conv_id,
+        target_norm,
+        0,
+        visited,
+        deadline,
+        &mut title_fallback,
+    );
+    exact.or(title_fallback)
 }
 
 fn press_sidebar_link(link: AXUIElementRef) -> (AXError, Option<Rect>) {
@@ -888,6 +1186,7 @@ fn press_sidebar_link(link: AXUIElementRef) -> (AXError, Option<Rect>) {
 
 fn try_press_in_window_sidebar(
     root: AXUIElementRef,
+    target_conv_id: Option<&str>,
     target_norm: &str,
     deadline: Instant,
 ) -> (Option<AXError>, Option<Rect>, usize, usize) {
@@ -909,9 +1208,13 @@ fn try_press_in_window_sidebar(
             break;
         }
         let mut link_visited = 0usize;
-        if let Some(link) =
-            find_sidebar_chat_link(nav_el.as_ptr(), target_norm, 0, &mut link_visited, deadline)
-        {
+        if let Some(link) = find_sidebar_chat_link(
+            nav_el.as_ptr(),
+            target_conv_id,
+            target_norm,
+            &mut link_visited,
+            deadline,
+        ) {
             let (rc, rect) = press_sidebar_link(link.as_ptr());
             return (Some(rc), rect, nav_count, link_visited);
         }
@@ -933,9 +1236,10 @@ pub fn toggle_sidebar(pid: i32) -> bool {
         }
         let mut wv = 0usize;
         let main_web = find_antigravity_web_area(w.as_ptr(), 0, &mut wv, deadline);
+        let win_rect = get_rect(w.as_ptr());
         let root = main_web.as_ref().map(|m| m.as_ptr()).unwrap_or(w.as_ptr());
         let mut bv = 0usize;
-        if let Some(btn) = find_toggle_sidebar_button(root, true, 0, &mut bv, deadline) {
+        if let Some(btn) = find_toggle_sidebar_button(root, win_rect, &mut bv, deadline) {
             let k_press = cfstr("AXPress");
             let rc = unsafe {
                 let e = AXUIElementPerformAction(btn.as_ptr(), k_press);
@@ -950,18 +1254,24 @@ pub fn toggle_sidebar(pid: i32) -> bool {
     ok
 }
 
-/// Switches Antigravity to the conversation matching `target_title`:
+/// Switches Antigravity to the conversation matching `conversation_id` (preferred, locale-proof
+/// via `AXURL` `/c/<conversation_id>`) or `target_title` (fallback):
 /// 1. Raises any existing Antigravity window already showing that conversation.
-/// 2. Searches Antigravity's main shell `AXWebArea` for `AXLandmarkNavigation` ("Sidebar"),
-///    skipping embedded third-party browser preview webviews.
-/// 3. If the sidebar is collapsed, temporarily expands it via `Toggle Sidebar` and retries.
-pub fn switch_to_chat_by_title_detailed(pid: i32, target_title: &str) -> SwitchResult {
+/// 2. Searches Antigravity's main shell `AXWebArea` for the sidebar landmark, skipping embedded
+///    third-party browser preview webviews.
+/// 3. If the sidebar is collapsed, temporarily expands it via the sidebar toggle button and retries.
+pub fn switch_to_chat_detailed(
+    pid: i32,
+    conversation_id: Option<&str>,
+    target_title: &str,
+) -> SwitchResult {
+    let target_conv_id = conversation_id.filter(|id| !id.is_empty());
     let target_norm = normalize_title(target_title);
-    if target_norm.is_empty() {
+    if target_conv_id.is_none() && target_norm.is_empty() {
         return SwitchResult {
             switched: false,
             method: None,
-            detail: "empty target title".to_string(),
+            detail: "empty target title and conversation_id".to_string(),
             expanded_sidebar_pid: None,
             link_rect: None,
         };
@@ -999,25 +1309,36 @@ pub fn switch_to_chat_by_title_detailed(pid: i32, target_title: &str) -> SwitchR
         }
         let mut wv = 0usize;
         let main_web = find_antigravity_web_area(w.as_ptr(), 0, &mut wv, deadline);
-        if let Some(raw_title) = window_best_title(w.as_ptr(), main_web.as_ref()) {
-            if titles_match_window(&target_norm, &raw_title) {
-                let k_main = cfstr("AXMain");
-                let k_raise = cfstr("AXRaise");
-                unsafe {
-                    let _ = AXUIElementSetAttributeValue(w.as_ptr(), k_main, kCFBooleanTrue);
-                    let _ = AXUIElementPerformAction(w.as_ptr(), k_raise);
-                    CFRelease(k_main);
-                    CFRelease(k_raise);
-                    CFRelease(app);
-                }
-                return SwitchResult {
-                    switched: true,
-                    method: Some(SwitchMethod::RaisedWindow),
-                    detail: format!("raised window {:?}", raw_title),
-                    expanded_sidebar_pid: None,
-                    link_rect: None,
-                };
+        let web_cid = main_web
+            .as_ref()
+            .and_then(|mw| get_url_attr(mw.as_ptr()))
+            .and_then(|u| extract_conversation_id_from_url(&u));
+        let raw_title = window_best_title(w.as_ptr(), main_web.as_ref());
+        let cid_match = target_conv_id.is_some() && web_cid.as_deref() == target_conv_id;
+        let title_match = raw_title
+            .as_deref()
+            .is_some_and(|t| !target_norm.is_empty() && titles_match_window(&target_norm, t));
+        if cid_match || title_match {
+            let k_main = cfstr("AXMain");
+            let k_raise = cfstr("AXRaise");
+            unsafe {
+                let _ = AXUIElementSetAttributeValue(w.as_ptr(), k_main, kCFBooleanTrue);
+                let _ = AXUIElementPerformAction(w.as_ptr(), k_raise);
+                CFRelease(k_main);
+                CFRelease(k_raise);
+                CFRelease(app);
             }
+            return SwitchResult {
+                switched: true,
+                method: Some(SwitchMethod::RaisedWindow),
+                detail: format!(
+                    "raised window {:?} (cid_match={})",
+                    raw_title.unwrap_or_default(),
+                    cid_match
+                ),
+                expanded_sidebar_pid: None,
+                link_rect: None,
+            };
         }
     }
 
@@ -1037,7 +1358,7 @@ pub fn switch_to_chat_by_title_detailed(pid: i32, target_title: &str) -> SwitchR
         let win_rect = get_rect(w.as_ptr());
         let root = main_web.as_ref().map(|m| m.as_ptr()).unwrap_or(w.as_ptr());
         let (rc_opt, link_rect, nav_count, visited) =
-            try_press_in_window_sidebar(root, &target_norm, deadline);
+            try_press_in_window_sidebar(root, target_conv_id, &target_norm, deadline);
         total_navs += nav_count;
         let safe_rect = link_rect.filter(|r| match win_rect {
             Some(wr) => {
@@ -1088,7 +1409,7 @@ pub fn switch_to_chat_by_title_detailed(pid: i32, target_title: &str) -> SwitchR
             let win_rect = get_rect(w.as_ptr());
             let root = main_web.as_ref().map(|m| m.as_ptr()).unwrap_or(w.as_ptr());
             let mut bv = 0usize;
-            if let Some(btn) = find_toggle_sidebar_button(root, true, 0, &mut bv, deadline) {
+            if let Some(btn) = find_toggle_sidebar_button(root, win_rect, &mut bv, deadline) {
                 let k_press = cfstr("AXPress");
                 let toggled = unsafe {
                     let e = AXUIElementPerformAction(btn.as_ptr(), k_press);
@@ -1098,8 +1419,12 @@ pub fn switch_to_chat_by_title_detailed(pid: i32, target_title: &str) -> SwitchR
                 if toggled {
                     std::thread::sleep(Duration::from_millis(180));
                     let retry_deadline = deadline.max(Instant::now() + Duration::from_millis(600));
-                    let (rc_opt, link_rect, nav_count, visited) =
-                        try_press_in_window_sidebar(root, &target_norm, retry_deadline);
+                    let (rc_opt, link_rect, nav_count, visited) = try_press_in_window_sidebar(
+                        root,
+                        target_conv_id,
+                        &target_norm,
+                        retry_deadline,
+                    );
                     let safe_rect = link_rect.filter(|r| match win_rect {
                         Some(wr) => {
                             r.x >= wr.x
@@ -1151,6 +1476,12 @@ pub fn switch_to_chat_by_title_detailed(pid: i32, target_title: &str) -> SwitchR
         expanded_sidebar_pid: None,
         link_rect: None,
     }
+}
+
+/// Switches Antigravity to the conversation matching `target_title`.
+#[allow(dead_code)]
+pub fn switch_to_chat_by_title_detailed(pid: i32, target_title: &str) -> SwitchResult {
+    switch_to_chat_detailed(pid, None, target_title)
 }
 
 /// Switches Antigravity to the conversation matching `target_title`.
@@ -1275,7 +1606,7 @@ pub fn enable_manual_accessibility(pid: i32) -> bool {
     err == K_AX_ERROR_SUCCESS
 }
 
-pub fn get_active_window_title() -> Option<String> {
+pub fn get_active_window_info() -> Option<ActiveWindowInfo> {
     let pid = frontmost_antigravity_pid().or_else(any_antigravity_pid)?;
     let app = create_app_element(pid);
     if app.is_null() {
@@ -1288,29 +1619,48 @@ pub fn get_active_window_title() -> Option<String> {
     }
 
     let deadline = Instant::now() + AX_WALK_BUDGET;
-    let title = if let Some(win) = get_attr(app, "AXFocusedWindow") {
+    let info = if let Some(win) = get_attr(app, "AXFocusedWindow") {
         let mut wv = 0usize;
         let main_web = find_antigravity_web_area(win, 0, &mut wv, deadline);
-        let t = window_best_title(win, main_web.as_ref());
+        let web_url = main_web.as_ref().and_then(|mw| get_url_attr(mw.as_ptr()));
+        let title = window_best_title(win, main_web.as_ref()).unwrap_or_default();
+        let conversation_id = web_url.as_deref().and_then(extract_conversation_id_from_url);
+        let is_new_conversation = web_url.as_deref().is_some_and(is_new_conversation_url);
         unsafe { CFRelease(win) };
-        t
+        Some(ActiveWindowInfo {
+            title,
+            conversation_id,
+            is_new_conversation,
+        })
     } else if let Some(wins) = get_attr(app, "AXWindows") {
-        let t = if unsafe { CFArrayGetCount(wins) } > 0 {
+        let info = if unsafe { CFArrayGetCount(wins) } > 0 {
             let w = unsafe { CFArrayGetValueAtIndex(wins, 0) };
             let mut wv = 0usize;
             let main_web = find_antigravity_web_area(w, 0, &mut wv, deadline);
-            window_best_title(w, main_web.as_ref())
+            let web_url = main_web.as_ref().and_then(|mw| get_url_attr(mw.as_ptr()));
+            let title = window_best_title(w, main_web.as_ref()).unwrap_or_default();
+            let conversation_id = web_url.as_deref().and_then(extract_conversation_id_from_url);
+            let is_new_conversation = web_url.as_deref().is_some_and(is_new_conversation_url);
+            Some(ActiveWindowInfo {
+                title,
+                conversation_id,
+                is_new_conversation,
+            })
         } else {
             None
         };
         unsafe { CFRelease(wins) };
-        t
+        info
     } else {
         None
     };
 
     unsafe { CFRelease(app) };
-    title
+    info
+}
+
+pub fn get_active_window_title() -> Option<String> {
+    get_active_window_info().and_then(|i| (!i.title.is_empty()).then_some(i.title))
 }
 
 fn find_message_input(
@@ -1530,10 +1880,10 @@ fn subtree_has_cancel_button(
     }
     *visited += 1;
     if get_str_attr(el, "AXRole").as_deref() == Some("AXButton") {
-        if let Some(desc) = get_str_attr(el, "AXDescription") {
-            if is_cancel_generation_button(&desc) {
-                return true;
-            }
+        let dom_classes = get_str_list_attr(el, "AXDOMClassList");
+        let desc = get_str_attr(el, "AXDescription").unwrap_or_default();
+        if is_cancel_generation_button_match(&dom_classes, &desc) {
+            return true;
         }
     }
     if let Some(ch) = get_attr(el, "AXChildren") {
@@ -1809,6 +2159,9 @@ pub fn inspect_composer(pid: i32) -> Option<ComposerInfo> {
     let deadline = Instant::now() + AX_WALK_BUDGET;
     let mut wv = 0usize;
     let main_web = find_antigravity_web_area(win, 0, &mut wv, deadline);
+    let web_url = main_web.as_ref().and_then(|mw| get_url_attr(mw.as_ptr()));
+    let conversation_id = web_url.as_deref().and_then(extract_conversation_id_from_url);
+    let is_new_conversation = web_url.as_deref().is_some_and(is_new_conversation_url);
     let window_title = window_best_title(win, main_web.as_ref()).unwrap_or_default();
     let win_rect = get_rect(win);
 
@@ -1874,6 +2227,8 @@ pub fn inspect_composer(pid: i32) -> Option<ComposerInfo> {
 
     Some(ComposerInfo {
         window_title,
+        conversation_id,
+        is_new_conversation,
         rect,
         live_text,
         is_empty,
@@ -2304,5 +2659,213 @@ mod tests {
             Some(comp),
             "Chiedi qualsiasi cosa, @ per menzionare, / per le azioni"
         ));
+    }
+
+    #[test]
+    fn extracts_conversation_id_and_detects_new_chat_from_ax_url() {
+        assert_eq!(
+            extract_conversation_id_from_url(
+                "http://127.0.0.1:55408/c/8bff2e5f-b3b0-4d9a-bbb7-c7aaf5bc9b71?project=outside-of-project"
+            )
+            .as_deref(),
+            Some("8bff2e5f-b3b0-4d9a-bbb7-c7aaf5bc9b71")
+        );
+        assert_eq!(
+            extract_conversation_id_from_url("http://localhost:41234/c/abcdef12-3456-7890/")
+                .as_deref(),
+            Some("abcdef12-3456-7890")
+        );
+        assert!(!is_new_conversation_url(
+            "http://127.0.0.1:55408/c/8bff2e5f-b3b0-4d9a-bbb7-c7aaf5bc9b71?project=outside-of-project"
+        ));
+
+        assert_eq!(extract_conversation_id_from_url("http://127.0.0.1:55408/"), None);
+        assert!(is_new_conversation_url("http://127.0.0.1:55408/"));
+        assert!(is_new_conversation_url("http://127.0.0.1:55408/?project=foo"));
+        assert!(is_new_conversation_url("http://localhost:55408/#top"));
+
+        for url in [
+            "http://127.0.0.1:55408/customizations",
+            "http://127.0.0.1:55408/view/plugin-panel",
+            "data:text/html,%3C!doctype%20html%3E",
+            "https://example.com/c/8bff2e5f-b3b0-4d9a-bbb7-c7aaf5bc9b71",
+            "http://127.0.0.1:55408/c/short",
+        ] {
+            assert_eq!(extract_conversation_id_from_url(url), None, "url={}", url);
+            assert!(!is_new_conversation_url(url), "url={}", url);
+        }
+    }
+
+    #[test]
+    fn detects_antigravity_web_area_by_url_regardless_of_title() {
+        assert!(is_antigravity_web_area(
+            Some("http://127.0.0.1:55408/c/8bff2e5f-b3b0-4d9a-bbb7-c7aaf5bc9b71"),
+            "日本語タイトル"
+        ));
+        assert!(!is_antigravity_web_area(
+            Some("data:text/html,%3Chtml%3E"),
+            "Antigravity"
+        ));
+        assert!(!is_antigravity_web_area(
+            Some("https://example.com/docs"),
+            "Docs - Antigravity"
+        ));
+        assert!(is_antigravity_web_area(None, "Sample Chat - Antigravity"));
+        assert!(!is_antigravity_web_area(None, "Random Web Page"));
+    }
+
+    #[test]
+    fn detects_stop_button_by_dom_class_in_any_language() {
+        let stop_cls = vec!["agy-stop-button".to_string(), "flex".to_string()];
+        assert!(is_cancel_generation_button_match(&stop_cls, "停止"));
+        assert!(is_cancel_generation_button_match(&stop_cls, "Zatrzymaj"));
+        assert!(is_cancel_generation_button_match(&stop_cls, "إيقاف"));
+        assert!(is_cancel_generation_button_match(&stop_cls, ""));
+
+        let undo_cls = vec!["text-muted-foreground".to_string(), "p-1".to_string()];
+        assert!(!is_cancel_generation_button_match(&undo_cls, "元に戻す"));
+        assert!(!is_cancel_generation_button_match(&undo_cls, "Cofnij do tego miejsca"));
+        assert!(!is_cancel_generation_button_match(&undo_cls, "Revert changes"));
+    }
+
+    #[test]
+    fn classifies_sidebar_nav_by_dom_class_and_geometry_in_any_language() {
+        let sidebar_cls = vec!["h-full".to_string(), "flex".to_string(), "bg-sidebar".to_string()];
+        let full_rect = Some(Rect { x: 0.0, y: 39.0, w: 256.0, h: 1072.0 });
+        assert_eq!(
+            classify_sidebar_nav(&sidebar_cls, "サイドバー", full_rect),
+            SidebarNavMatch::Preferred
+        );
+        assert_eq!(
+            classify_sidebar_nav(&sidebar_cls, "Pasek boczny", full_rect),
+            SidebarNavMatch::Preferred
+        );
+        assert_eq!(
+            classify_sidebar_nav(&sidebar_cls, "الشريط الجانبي", full_rect),
+            SidebarNavMatch::Preferred
+        );
+
+        let rail_cls = vec!["group/rail".to_string(), "pointer-events-none".to_string()];
+        assert_eq!(
+            classify_sidebar_nav(&rail_cls, "会話ターン", full_rect),
+            SidebarNavMatch::Ignore
+        );
+
+        let narrow_rect = Some(Rect { x: 257.0, y: 79.0, w: 28.0, h: 1024.0 });
+        let short_rect = Some(Rect { x: 265.0, y: 45.0, w: 233.0, h: 28.0 });
+        assert_eq!(
+            classify_sidebar_nav(&[], "未知のナビ", narrow_rect),
+            SidebarNavMatch::Ignore
+        );
+        assert_eq!(
+            classify_sidebar_nav(&[], "Şerit", short_rect),
+            SidebarNavMatch::Ignore
+        );
+        assert_eq!(
+            classify_sidebar_nav(&[], "未知のナビ", full_rect),
+            SidebarNavMatch::Fallback
+        );
+    }
+
+    #[test]
+    fn classifies_sidebar_links_by_url_and_icon_class_in_any_language() {
+        let target_id = "8bff2e5f-b3b0-4d9a-bbb7-c7aaf5bc9b71";
+        let target_norm = normalize_title("original title");
+        assert_eq!(
+            classify_sidebar_candidate(
+                "AXLink",
+                Some("http://127.0.0.1:55408/c/8bff2e5f-b3b0-4d9a-bbb7-c7aaf5bc9b71"),
+                &[],
+                "名前を変更したチャット",
+                Some(target_id),
+                &target_norm
+            ),
+            SidebarLinkMatch::ExactConversationId
+        );
+        assert_eq!(
+            classify_sidebar_candidate(
+                "AXLink",
+                Some("http://127.0.0.1:55408/"),
+                &[],
+                "新しい会話",
+                Some(target_id),
+                &target_norm
+            ),
+            SidebarLinkMatch::Skip
+        );
+        assert_eq!(
+            classify_sidebar_candidate(
+                "AXLink",
+                Some("http://127.0.0.1:55408/customizations"),
+                &[],
+                "プラグイン",
+                Some(target_id),
+                &target_norm
+            ),
+            SidebarLinkMatch::Skip
+        );
+        assert_eq!(
+            classify_sidebar_candidate(
+                "AXLink",
+                Some("http://127.0.0.1:55408/view/panel"),
+                &[],
+                "original title",
+                Some(target_id),
+                &target_norm
+            ),
+            SidebarLinkMatch::Skip
+        );
+        assert_eq!(
+            classify_sidebar_candidate(
+                "AXButton",
+                None,
+                &["agy-button".to_string(), "agy-button-icon".to_string()],
+                "アーカイブ",
+                Some(target_id),
+                &target_norm
+            ),
+            SidebarLinkMatch::Skip
+        );
+        assert_eq!(
+            classify_sidebar_candidate(
+                "AXButton",
+                None,
+                &["agy-button-icon-sm".to_string()],
+                "Archiwizuj",
+                Some(target_id),
+                &target_norm
+            ),
+            SidebarLinkMatch::Skip
+        );
+        assert_eq!(
+            classify_sidebar_candidate(
+                "AXLink",
+                Some("http://127.0.0.1:55408/c/other-uuid-1234"),
+                &[],
+                "original title",
+                Some(target_id),
+                &target_norm
+            ),
+            SidebarLinkMatch::TitleMatch
+        );
+    }
+
+    #[test]
+    fn finds_top_left_toggle_sidebar_button_by_geometry_in_any_language() {
+        let win = Rect { x: 0.0, y: 0.0, w: 1800.0, h: 1100.0 };
+        let cls = vec!["agy-button".to_string(), "agy-button-icon-lg".to_string()];
+        let toggle = Rect { x: 88.0, y: 45.0, w: 28.0, h: 28.0 };
+        let back = Rect { x: 120.0, y: 45.0, w: 28.0, h: 28.0 };
+        let forward = Rect { x: 152.0, y: 45.0, w: 28.0, h: 28.0 };
+        let side_panel = Rect { x: 1764.0, y: 45.0, w: 28.0, h: 28.0 };
+        let body_btn = Rect { x: 88.0, y: 200.0, w: 28.0, h: 28.0 };
+
+        assert!(is_top_left_sidebar_toggle_candidate(&cls, toggle, win));
+        assert!(is_top_left_sidebar_toggle_candidate(&cls, back, win));
+        assert!(toggle.x < back.x);
+        assert!(!is_top_left_sidebar_toggle_candidate(&cls, forward, win));
+        assert!(!is_top_left_sidebar_toggle_candidate(&cls, side_panel, win));
+        assert!(!is_top_left_sidebar_toggle_candidate(&cls, body_btn, win));
+        assert!(!is_top_left_sidebar_toggle_candidate(&["agy-button-icon".to_string()], toggle, win));
     }
 }
