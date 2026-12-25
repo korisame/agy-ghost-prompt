@@ -199,7 +199,7 @@ pub fn normalize_project_key(
     }
     if let Some(t) = window_title {
         let norm = normalize_title(t);
-        if !norm.is_empty() && norm != "antigravity" && norm != "new conversation" {
+        if !crate::state::is_generic_window_title(t) && !norm.is_empty() {
             let short: String = norm.chars().take(40).collect();
             return format!("chat:{}", short);
         }

@@ -506,8 +506,100 @@ fn is_antigravity_web_area_title(title: &str) -> bool {
         || t.to_ascii_lowercase().ends_with(" - antigravity")
 }
 
+fn is_composer_description(desc: &str) -> bool {
+    let d = desc.trim().to_lowercase();
+    matches!(
+        d.as_str(),
+        "message input"
+            | "input del messaggio"
+            | "campo messaggio"
+            | "saisie de message"
+            | "nachrichteneingabe"
+            | "entrada de mensaje"
+            | "entrada de mensagem"
+            | "メッセージ入力"
+            | "消息输入"
+            | "메시지 입력"
+            | "chat input"
+            | "prompt input"
+    )
+}
+
+fn is_composer_dom_classes(classes: &[String]) -> bool {
+    let has_cursor_text = classes.iter().any(|c| c.trim() == "cursor-text");
+    let has_lexical_marker = classes.iter().any(|c| {
+        let t = c.trim();
+        t.contains("unicode-bidi:plaintext") || t.contains("max-h-[300px]")
+    });
+    has_cursor_text && has_lexical_marker
+}
+
+fn is_composer_textarea(el: AXUIElementRef, desc: &str) -> bool {
+    is_composer_description(desc) || is_composer_dom_classes(&get_str_list_attr(el, "AXDOMClassList"))
+}
+
+fn is_sidebar_landmark(desc: &str) -> bool {
+    let d = desc.trim().to_lowercase();
+    matches!(
+        d.as_str(),
+        "sidebar"
+            | "barra laterale"
+            | "barre latérale"
+            | "seitenleiste"
+            | "barra lateral"
+            | "サイドバー"
+            | "侧边栏"
+            | "사이드바"
+    )
+}
+
+fn is_toggle_sidebar_button(desc: &str) -> bool {
+    let d = desc.trim().to_lowercase();
+    matches!(
+        d.as_str(),
+        "toggle sidebar"
+            | "show sidebar"
+            | "open sidebar"
+            | "attiva/disattiva barra laterale"
+            | "mostra barra laterale"
+            | "apri barra laterale"
+            | "afficher/masquer la barre latérale"
+            | "seitenleiste umschalten"
+            | "alternar barra lateral"
+    )
+}
+
+fn is_cancel_generation_button(desc: &str) -> bool {
+    let trimmed = desc.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_lowercase();
+    if low.contains("fino a questo punto") || low.contains("undo") || low.contains("revert") {
+        return false;
+    }
+    trimmed.contains("(⌃C)")
+        || trimmed.contains("(^C)")
+        || low == "cancel"
+        || low.starts_with("cancel (")
+        || low == "annulla"
+        || low.starts_with("annulla (")
+        || low == "annuler"
+        || low.starts_with("annuler (")
+        || low == "abbrechen"
+        || low.starts_with("abbrechen (")
+        || low == "cancelar"
+        || low.starts_with("cancelar (")
+        || low == "stop generating"
+        || low == "interrompi"
+        || low.starts_with("interrompi (")
+        || low.starts_with("キャンセル")
+        || low.starts_with("取消")
+        || low.starts_with("취소")
+}
+
 fn is_ignored_sidebar_button(label: &str) -> bool {
-    let l = label.trim().to_ascii_lowercase();
+    let l = label.trim().to_lowercase();
     l.is_empty()
         || l == "archive conversation"
         || l.starts_with("archive ")
@@ -516,11 +608,34 @@ fn is_ignored_sidebar_button(label: &str) -> bool {
         || l.starts_with("pin ")
         || l == "new conversation"
         || l == "toggle sidebar"
+        || l == "archivia conversazione"
+        || l.starts_with("archivia ")
+        || l.starts_with("elimina ")
+        || l.starts_with("rimuovi ")
+        || l.starts_with("fissa ")
+        || l.starts_with("stacca ")
+        || l == "nuova conversazione"
+        || l == "attiva/disattiva barra laterale"
+        || l == "comprimi plugin"
+        || l == "automazioni"
+        || l == "fissati"
+        || l == "inattivo"
+        || l == "impostazioni"
+        || l == "plugin"
 }
 
 fn is_non_sidebar_landmark(desc: &str) -> bool {
-    let d = desc.trim().to_ascii_lowercase();
-    matches!(d.as_str(), "breadcrumb" | "conversation turns")
+    let d = desc.trim().to_lowercase();
+    matches!(
+        d.as_str(),
+        "breadcrumb"
+            | "conversation turns"
+            | "turni della conversazione"
+            | "tours de conversation"
+            | "gesprächsrunden"
+            | "turnos de la conversación"
+            | "turnos da conversa"
+    )
 }
 
 /// Locates Antigravity's main shell `AXWebArea` inside `win`, skipping embedded third-party
@@ -623,9 +738,11 @@ fn collect_sidebar_navs(
     if let Some(sub) = get_str_attr(el, "AXSubrole") {
         if sub == "AXLandmarkNavigation" {
             let desc = get_str_attr(el, "AXDescription").unwrap_or_default();
-            if desc.trim().eq_ignore_ascii_case("sidebar") {
+            if is_sidebar_landmark(&desc) {
                 preferred.push(OwnedAX::retain(el));
-            } else if !is_non_sidebar_landmark(&desc) {
+            } else if !is_non_sidebar_landmark(&desc)
+                && !get_rect(el).is_some_and(|r| r.w < 120.0 || r.h < 120.0)
+            {
                 fallback.push(OwnedAX::retain(el));
             }
             return;
@@ -672,8 +789,7 @@ fn find_toggle_sidebar_button(
     }
     if role == "AXButton" {
         let desc = get_str_attr(el, "AXDescription").unwrap_or_default();
-        let d_low = desc.trim().to_ascii_lowercase();
-        if d_low == "toggle sidebar" || d_low == "show sidebar" || d_low == "open sidebar" {
+        if is_toggle_sidebar_button(&desc) {
             return Some(OwnedAX::retain(el));
         }
     }
@@ -1211,7 +1327,7 @@ fn find_message_input(
     let role = get_str_attr(el, "AXRole").unwrap_or_default();
     if role == "AXTextArea" {
         let desc = get_str_attr(el, "AXDescription").unwrap_or_default();
-        if desc == "Message input" {
+        if is_composer_textarea(el, &desc) {
             return Some(OwnedAX::retain(el));
         }
     }
@@ -1312,8 +1428,13 @@ fn is_placeholder_sibling_match(
     if trimmed.is_empty() || has_hidden_dom_class(dom_classes) {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("conversation:") {
+    let lower = trimmed.to_lowercase();
+    if lower.starts_with("conversation:")
+        || lower.starts_with("conversazione:")
+        || lower.starts_with("unterhaltung:")
+        || lower.starts_with("conversación:")
+        || lower.starts_with("conversa:")
+    {
         return false;
     }
     let Some(sib_r) = sibling_rect else {
@@ -1332,7 +1453,12 @@ fn is_placeholder_sibling_match(
         || lower.contains("/ for actions")
         || lower.contains("send a message")
         || lower.contains("type a message")
-        || lower.contains("follow up");
+        || lower.contains("follow up")
+        || lower.contains("chiedi qualsiasi cosa")
+        || lower.contains("@ per menzionare")
+        || lower.contains("/ per le azioni")
+        || lower.contains("invia un messaggio")
+        || lower.contains("scrivi un messaggio");
     let has_pointer_events_none = dom_classes
         .iter()
         .any(|c| c.trim().eq_ignore_ascii_case("pointer-events-none"));
@@ -1405,7 +1531,7 @@ fn subtree_has_cancel_button(
     *visited += 1;
     if get_str_attr(el, "AXRole").as_deref() == Some("AXButton") {
         if let Some(desc) = get_str_attr(el, "AXDescription") {
-            if desc.starts_with("Cancel") {
+            if is_cancel_generation_button(&desc) {
                 return true;
             }
         }
@@ -1692,7 +1818,7 @@ pub fn inspect_composer(pid: i32) -> Option<ComposerInfo> {
     if let Some(focused) = get_attr(app, "AXFocusedUIElement") {
         let role = get_str_attr(focused, "AXRole").unwrap_or_default();
         let desc = get_str_attr(focused, "AXDescription").unwrap_or_default();
-        if role == "AXTextArea" && desc == "Message input" {
+        if role == "AXTextArea" && is_composer_textarea(focused, &desc) {
             composer_el = Some(OwnedAX::retain(focused));
         } else if matches!(
             role.as_str(),
@@ -2118,6 +2244,65 @@ mod tests {
             ph_rect,
             Some(comp),
             "1/3 ready"
+        ));
+    }
+
+    #[test]
+    fn matches_localized_italian_and_language_agnostic_ax_labels() {
+        assert!(is_composer_description("Message input"));
+        assert!(is_composer_description("Input del messaggio"));
+        assert!(!is_composer_description("Search conversations"));
+
+        let lexical_classes = vec![
+            "max-h-[300px]".to_string(),
+            "cursor-text".to_string(),
+            "[&_p]:[unicode-bidi:plaintext]".to_string(),
+        ];
+        assert!(is_composer_dom_classes(&lexical_classes));
+        assert!(!is_composer_dom_classes(&["cursor-text".to_string(), "p-2".to_string()]));
+
+        assert!(is_cancel_generation_button("Cancel (⌃C)"));
+        assert!(is_cancel_generation_button("Annulla (⌃C)"));
+        assert!(is_cancel_generation_button("Stop (⌃C)"));
+        assert!(!is_cancel_generation_button("Annulla fino a questo punto"));
+        assert!(!is_cancel_generation_button("Undo change"));
+
+        assert!(is_sidebar_landmark("Sidebar"));
+        assert!(is_sidebar_landmark("Barra laterale"));
+        assert!(is_non_sidebar_landmark("Turni della conversazione"));
+        assert!(is_toggle_sidebar_button("Attiva/disattiva barra laterale"));
+        assert!(is_ignored_sidebar_button("Archivia conversazione"));
+        assert!(is_ignored_sidebar_button("Nuova conversazione"));
+
+        let comp = Rect {
+            x: 646.0,
+            y: 1010.0,
+            w: 758.0,
+            h: 40.0,
+        };
+        let ph_rect = Some(Rect {
+            x: 654.0,
+            y: 1018.0,
+            w: 742.0,
+            h: 24.0,
+        });
+        assert!(!is_placeholder_sibling_match(
+            &["sr-only".to_string()],
+            ph_rect,
+            Some(comp),
+            "Conversazione: Sample Chat"
+        ));
+        assert!(!is_placeholder_sibling_match(
+            &[],
+            ph_rect,
+            Some(comp),
+            "Conversazione: Sample Chat"
+        ));
+        assert!(is_placeholder_sibling_match(
+            &[],
+            ph_rect,
+            Some(comp),
+            "Chiedi qualsiasi cosa, @ per menzionare, / per le azioni"
         ));
     }
 }

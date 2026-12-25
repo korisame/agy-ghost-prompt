@@ -347,7 +347,16 @@ fn write_state_atomic(state: &GhostState) -> std::io::Result<()> {
 
 pub fn is_generic_window_title(title: &str) -> bool {
     let key = normalize_title(title);
-    key.is_empty() || key == "antigravity" || key == "new conversation"
+    matches!(
+        key.as_str(),
+        "" | "antigravity"
+            | "new conversation"
+            | "nuova conversazione"
+            | "nouvelle conversation"
+            | "neue unterhaltung"
+            | "nueva conversación"
+            | "nova conversa"
+    )
 }
 
 pub fn known_title_for_conversation(state: &GhostState, conversation_id: &str) -> Option<String> {
@@ -941,5 +950,25 @@ mod tests {
         assert!(save_suggestion_to_state(&mut st, legacy, 1000, MAX_AGE_SECS));
         assert!(clear_stale_turn_in_state(&mut st, "conv-legacy", 3, Some("Legacy Chat")));
         assert!(!st.by_title.contains_key("legacy chat"));
+    }
+
+    #[test]
+    fn recognizes_localized_generic_window_titles() {
+        assert!(is_generic_window_title("New Conversation"));
+        assert!(is_generic_window_title("Nuova conversazione"));
+        assert!(is_generic_window_title("Nouvelle conversation - Antigravity"));
+        assert!(!is_generic_window_title("Sample Chat"));
+
+        let entry = SuggestionEntry::from_suggestions(
+            vec!["Run checks".into()],
+            "conv-titled".into(),
+            Some("Sample Chat".into()),
+            5000,
+        )
+        .unwrap();
+        let mut st = GhostState::default();
+        st.by_title.insert("sample chat".into(), entry.clone());
+        st.latest = Some(entry);
+        assert!(pick_suggestion_at(&st, "Nuova conversazione", 5010).is_none());
     }
 }

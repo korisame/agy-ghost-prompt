@@ -2,6 +2,11 @@
 
 All notable changes to `agy-ghost-prompt` are documented here.
 
+## [v0.6.4] - 2026-12-25
+
+### Bug Fixes
+- **Locale-proof Accessibility detection for localized Antigravity builds (`src/ax.rs`, `src/state.rs`, `src/learning.rs`)**: replaced hardcoded English-only Accessibility labels with multilingual matchers plus a language-agnostic Lexical `AXDOMClassList` fallback for the composer (`cursor-text` with `unicode-bidi:plaintext` / `max-h-[300px]`), shortcut-based `(⌃C)` running-agent detection (while explicitly ignoring undo/revert buttons like `"Annulla fino a questo punto"`), localized sidebar/toggle/placeholder/`sr-only` `"Conversazione:"` handling, and localized generic untitled window checks (`"Nuova conversazione"`, etc.). Fixes `Composer: not found` when Antigravity runs in Italian or other non-English locales.
+
 ## [v0.6.3] - 2026-12-22
 
 ### Bug Fixes & Suggestion Freshness
