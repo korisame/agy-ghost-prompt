@@ -267,13 +267,31 @@ fn compute_sha256(path: &Path) -> Result<String, String> {
         .ok_or_else(|| "unexpected shasum output".to_string())
 }
 
-fn send_notification(title: &str, body: &str) {
-    let esc_title = title.replace('\\', "\\\\").replace('"', "\\\"");
-    let esc_body = body.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!(
+fn sanitize_applescript_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn format_applescript_notification(title: &str, body: &str) -> String {
+    let esc_title = sanitize_applescript_string(title);
+    let esc_body = sanitize_applescript_string(body);
+    format!(
         "display notification \"{}\" with title \"{}\"",
         esc_body, esc_title
-    );
+    )
+}
+
+pub fn send_macos_notification(title: &str, body: &str) {
+    let script = format_applescript_notification(title, body);
     let _ = Command::new("/usr/bin/osascript")
         .args(["-e", &script])
         .status();
@@ -346,20 +364,20 @@ pub fn run_update(check_only: bool, notify: bool) -> Result<(), String> {
     if notify {
         match &res {
             Ok(Some(tag)) => {
-                send_notification(
+                send_macos_notification(
                     "agy-ghost-prompt",
                     &format!("Updated to {} and restarted.", tag),
                 );
             }
             Ok(None) => {
-                send_notification(
+                send_macos_notification(
                     "agy-ghost-prompt",
                     &format!("Already up to date (v{}).", env!("CARGO_PKG_VERSION")),
                 );
             }
             Err(e) => {
                 append_rotated_log(&log_path(), &format!("1-click update failed: {}", e));
-                send_notification(
+                send_macos_notification(
                     "agy-ghost-prompt",
                     "Update failed: run 'agy-ghost-prompt update' in Terminal for details.",
                 );
@@ -653,5 +671,20 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  agy-ghost-prom
             cached_available_update_from(&untrusted, "0.6.5"),
             Some(("v9.9.9".into(), FALLBACK_RELEASE_URL.into()))
         );
+    }
+
+    #[test]
+    fn format_applescript_notification_strips_newlines_and_escapes_quotes() {
+        let script = format_applescript_notification(
+            "agy\"ghost\n\x00",
+            "line1\r\nline2\\path \"quoted\"\ttab",
+        );
+        assert_eq!(
+            script,
+            "display notification \"line1  line2\\\\path \\\"quoted\\\" tab\" with title \"agy\\\"ghost \""
+        );
+        assert!(!script.contains('\n'));
+        assert!(!script.contains('\r'));
+        assert!(!script.contains('\0'));
     }
 }

@@ -85,6 +85,21 @@ fn launch_agents_dir() -> PathBuf {
     home_dir().join("Library").join("LaunchAgents")
 }
 
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn existing_bundle_id(plist_path: &Path) -> Option<String> {
     let text = fs::read_to_string(plist_path).ok()?;
     let idx = text.find("<key>CFBundleIdentifier</key>")?;
@@ -294,8 +309,8 @@ pub fn run_install() -> Result<(), String> {
 </dict>
 </plist>
 "#,
-        bundle_id,
-        env!("CARGO_PKG_VERSION")
+        xml_escape(&bundle_id),
+        xml_escape(env!("CARGO_PKG_VERSION"))
     );
     fs::write(&plist_path, info_plist).map_err(|e| format!("write Info.plist: {}", e))?;
 
@@ -337,6 +352,10 @@ pub fn run_install() -> Result<(), String> {
 <dict>
     <key>Label</key>
     <string>{}</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>{}</string>
+    </array>
     <key>ProgramArguments</key>
     <array>
         <string>{}</string>
@@ -362,10 +381,11 @@ pub fn run_install() -> Result<(), String> {
 </dict>
 </plist>
 "#,
-        label,
-        app_bin.display(),
-        cache.display(),
-        cache.display()
+        xml_escape(&label),
+        xml_escape(&bundle_id),
+        xml_escape(&app_bin.display().to_string()),
+        xml_escape(&cache.display().to_string()),
+        xml_escape(&cache.display().to_string())
     );
     fs::write(&la_plist, launch_agent_xml).map_err(|e| format!("write LaunchAgent: {}", e))?;
 
@@ -534,5 +554,13 @@ mod tests {
         assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o755);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xml_escape_handles_special_plist_chars() {
+        assert_eq!(
+            xml_escape("a & b <c> \"d\" 'e'"),
+            "a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos;"
+        );
     }
 }

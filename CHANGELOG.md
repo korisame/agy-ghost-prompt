@@ -2,6 +2,15 @@
 
 All notable changes to `agy-ghost-prompt` are documented here.
 
+## [v0.6.7] - 2026-12-28
+
+### Operational Robustness, Privacy & FFI
+- **Strip absolute local build paths (`Cargo.toml`)**: enabled `trim-paths = "object"` under `[profile.release]` so shipped binaries do not embed builder filesystem paths.
+- **Pure-Rust loopback HTTP RPC (`src/hook.rs`)**: replaced `curl` subprocess calls in `resolve_conversation_title_rpc` with a loopback-only `TcpStream` HTTP/1.1 POST client (supporting both `Content-Length` and `Transfer-Encoding: chunked` with CSRF header injection checks) so CSRF tokens never appear in process argv.
+- **Outer watchdog on `run_generate` fallback (`src/hook.rs`)**: bounded the non-daemon `agy` subprocess with a 35s `poll`-based timeout and 512 KB stdout cap (`run_command_with_timeout`).
+- **Notification, path, and plist hardening (`src/update.rs`, `src/overlay.rs`, `src/dock.rs`, `src/install.rs`)**: deduplicated macOS AppleScript notifications with control-char/newline sanitization, canonicalized paths in `dock::open_action_path` before `/usr/bin/open`, XML-escaped plist values, and added `AssociatedBundleIdentifiers` to the LaunchAgent plist.
+- **FFI unwind guards and wake cooldown (`src/overlay.rs`)**: wrapped all `extern "C"` callbacks (`ax_observer_callback`, `kqueue_wakeup_perform`, `tap_command_wakeup_perform`, `event_tap_callback`) in `std::panic::catch_unwind` and added a 5-second cooldown on `onWake:` to suppress redundant `AXObserver` resets.
+
 ## [v0.6.6] - 2026-12-28
 
 ### Security & Reliability

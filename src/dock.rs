@@ -2745,10 +2745,17 @@ pub fn execute_dock_action(item: DockItem, mode: DockExecuteMode) {
 }
 
 pub fn open_action_path(path: &str) -> bool {
-    if path.trim().is_empty() || !Path::new(path).exists() {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    let ok = Command::new("/usr/bin/open").arg(path).spawn().is_ok();
+    let Ok(canon) = std::fs::canonicalize(trimmed) else {
+        return false;
+    };
+    if !canon.to_string_lossy().starts_with('/') {
+        return false;
+    }
+    let ok = Command::new("/usr/bin/open").arg(&canon).spawn().is_ok();
     if ok {
         std::thread::spawn(stats::record_action_opened);
     }

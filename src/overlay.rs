@@ -632,6 +632,17 @@ pub fn wake_main_loop() {
         }
     }
 }
+const WAKE_COOLDOWN: Duration = Duration::from_secs(5);
+static LAST_WAKE_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn should_handle_wake(last: &mut Option<Instant>, now: Instant, cooldown: Duration) -> bool {
+    if last.is_some_and(|prev| now.saturating_duration_since(prev) < cooldown) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
 const UPDATE_POLL_INTERVAL_SECS: f64 = 21_600.0; // check cache timestamp every 6h; network at most 1x/24h
 const KOFI_URL: &str = "https://ko-fi.com/shaungori";
 
@@ -2346,18 +2357,6 @@ fn update_config_live<F: FnOnce(&mut UserConfig)>(mtm: MainThreadMarker, f: F) {
     schedule_refresh(0.05);
 }
 
-fn send_macos_notification(title: &str, body: &str) {
-    let esc_title = title.replace('\\', "\\\\").replace('"', "\\\"");
-    let esc_body = body.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!(
-        "display notification \"{}\" with title \"{}\"",
-        esc_body, esc_title
-    );
-    let _ = Command::new("/usr/bin/osascript")
-        .args(["-e", &script])
-        .status();
-}
-
 /// Checks GitHub Releases in a background thread when due (once per 24h) or when triggered manually.
 /// Writes `~/.cache/agy-ghost-prompt/update_check.json` so the existing `kqueue` watcher updates
 /// the Menu Bar dot immediately with zero polling, and notifies at most once per release tag.
@@ -2386,7 +2385,7 @@ fn trigger_update_check(force: bool, notify_up_to_date: bool) {
                         || st.notified_tag.as_deref() != Some(rel.tag_name.as_str());
                     if should_notify {
                         crate::update::mark_notified(&rel.tag_name);
-                        send_macos_notification(
+                        crate::update::send_macos_notification(
                             "agy-ghost-prompt",
                             &format!(
                                 "Update {} available: open the menu bar icon to install, or run `agy-ghost-prompt update`.",
@@ -2399,7 +2398,7 @@ fn trigger_update_check(force: bool, notify_up_to_date: bool) {
                         rel.tag_name, current
                     ));
                 } else if notify_up_to_date {
-                    send_macos_notification(
+                    crate::update::send_macos_notification(
                         "agy-ghost-prompt",
                         &format!("You are up to date (v{}).", current),
                     );
@@ -2408,7 +2407,10 @@ fn trigger_update_check(force: bool, notify_up_to_date: bool) {
             Err(e) => {
                 daemon_log(&format!("update check failed: {}", e));
                 if notify_up_to_date {
-                    send_macos_notification("agy-ghost-prompt", "Update check failed (offline?)");
+                    crate::update::send_macos_notification(
+                        "agy-ghost-prompt",
+                        "Update check failed (offline?)",
+                    );
                 }
             }
         }
@@ -2828,36 +2830,42 @@ extern "C" fn ax_observer_callback(
     _refcon: *mut c_void,
 ) {
     // Debounce bursty AX notifications (e.g. window drag/resize or React DOM updates)
-    schedule_refresh(0.035);
+    let _ = std::panic::catch_unwind(|| {
+        schedule_refresh(0.035);
+    });
 }
 
 extern "C" fn kqueue_wakeup_perform(_info: *mut c_void) {
-    schedule_refresh(0.02);
+    let _ = std::panic::catch_unwind(|| {
+        schedule_refresh(0.02);
+    });
 }
 
 extern "C" fn tap_command_wakeup_perform(_info: *mut c_void) {
-    let cmds: Vec<TapCommand> = {
-        let Some(q) = TAP_CMD_QUEUE.get() else {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cmds: Vec<TapCommand> = {
+            let Some(q) = TAP_CMD_QUEUE.get() else {
+                return;
+            };
+            let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain(..).collect()
+        };
+        if cmds.is_empty() {
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
-        let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
-        guard.drain(..).collect()
-    };
-    if cmds.is_empty() {
-        return;
-    }
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    for cmd in cmds {
-        match cmd {
-            TapCommand::LogMessage(msg) => daemon_log(&msg),
-            TapCommand::ToggleGhostDock => toggle_ghost_dock(mtm, false),
-            TapCommand::KeyEvent { keycode, flags, .. } => {
-                process_key_event_on_main(mtm, keycode, flags);
+        for cmd in cmds {
+            match cmd {
+                TapCommand::LogMessage(msg) => daemon_log(&msg),
+                TapCommand::ToggleGhostDock => toggle_ghost_dock(mtm, false),
+                TapCommand::KeyEvent { keycode, flags, .. } => {
+                    process_key_event_on_main(mtm, keycode, flags);
+                }
             }
         }
-    }
+    }));
 }
 
 extern "C" fn event_tap_callback(
@@ -2866,78 +2874,82 @@ extern "C" fn event_tap_callback(
     event: CGEventRef,
     _user_info: *mut c_void,
 ) -> CGEventRef {
-    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
-        || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
-    {
-        let reason = if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
-            TapDisableReason::Timeout
-        } else {
-            TapDisableReason::UserInput
-        };
-        let (action, log_msg) = {
-            let tracker = TAP_TIMEOUT_TRACKER.get_or_init(|| Mutex::new(TapTimeoutTracker::new()));
-            let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
-            guard.record(Instant::now(), reason)
-        };
-        if let Some(msg) = log_msg {
-            enqueue_tap_command(TapCommand::LogMessage(msg));
-        }
-        match action {
-            TapReenableAction::ReenableNow => {
-                let port = TAP_PORT_PTR.load(Ordering::Acquire) as CFMachPortRef;
-                if !port.is_null() {
-                    unsafe { CGEventTapEnable(port, true) };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> CGEventRef {
+        if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+            || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        {
+            let reason = if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
+                TapDisableReason::Timeout
+            } else {
+                TapDisableReason::UserInput
+            };
+            let (action, log_msg) = {
+                let tracker =
+                    TAP_TIMEOUT_TRACKER.get_or_init(|| Mutex::new(TapTimeoutTracker::new()));
+                let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+                guard.record(Instant::now(), reason)
+            };
+            if let Some(msg) = log_msg {
+                enqueue_tap_command(TapCommand::LogMessage(msg));
+            }
+            match action {
+                TapReenableAction::ReenableNow => {
+                    let port = TAP_PORT_PTR.load(Ordering::Acquire) as CFMachPortRef;
+                    if !port.is_null() {
+                        unsafe { CGEventTapEnable(port, true) };
+                    }
+                }
+                TapReenableAction::ReenableAfter(delay) => {
+                    schedule_tap_reenable(delay);
                 }
             }
-            TapReenableAction::ReenableAfter(delay) => {
-                schedule_tap_reenable(delay);
+            return event;
+        }
+
+        if event_type != K_CG_EVENT_KEY_DOWN {
+            return event;
+        }
+
+        // Never intercept or trigger refreshes on our own synthetic Unicode/Return events
+        let user_data = unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) };
+        if user_data == ax::AGY_SYNTHETIC_EVENT_TAG {
+            return event;
+        }
+
+        let keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
+        let flags = unsafe { CGEventGetFlags(event) };
+        let dock_in_flight = dock::is_exec_in_flight();
+
+        let decision = {
+            let mut guard = TAP_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+            decide_tap_event(&mut guard, keycode, flags, dock_in_flight)
+        };
+
+        match decision {
+            TapDecision::PassThroughIgnore => event,
+            TapDecision::PassThroughForward => {
+                enqueue_tap_command(TapCommand::KeyEvent {
+                    keycode,
+                    flags,
+                    swallowed: false,
+                });
+                event
+            }
+            TapDecision::SwallowAndForward => {
+                enqueue_tap_command(TapCommand::KeyEvent {
+                    keycode,
+                    flags,
+                    swallowed: true,
+                });
+                ptr::null_mut()
+            }
+            TapDecision::SwallowToggleDock => {
+                enqueue_tap_command(TapCommand::ToggleGhostDock);
+                ptr::null_mut()
             }
         }
-        return event;
-    }
-
-    if event_type != K_CG_EVENT_KEY_DOWN {
-        return event;
-    }
-
-    // Never intercept or trigger refreshes on our own synthetic Unicode/Return events
-    let user_data = unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) };
-    if user_data == ax::AGY_SYNTHETIC_EVENT_TAG {
-        return event;
-    }
-
-    let keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
-    let flags = unsafe { CGEventGetFlags(event) };
-    let dock_in_flight = dock::is_exec_in_flight();
-
-    let decision = {
-        let mut guard = TAP_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
-        decide_tap_event(&mut guard, keycode, flags, dock_in_flight)
-    };
-
-    match decision {
-        TapDecision::PassThroughIgnore => event,
-        TapDecision::PassThroughForward => {
-            enqueue_tap_command(TapCommand::KeyEvent {
-                keycode,
-                flags,
-                swallowed: false,
-            });
-            event
-        }
-        TapDecision::SwallowAndForward => {
-            enqueue_tap_command(TapCommand::KeyEvent {
-                keycode,
-                flags,
-                swallowed: true,
-            });
-            ptr::null_mut()
-        }
-        TapDecision::SwallowToggleDock => {
-            enqueue_tap_command(TapCommand::ToggleGhostDock);
-            ptr::null_mut()
-        }
-    }
+    }))
+    .unwrap_or(event)
 }
 
 fn spawn_accept_insertion(p: AcceptPayload) {
@@ -4234,6 +4246,14 @@ define_class!(
 
         #[unsafe(method(onWake:))]
         fn on_wake(&self, _notif: &NSNotification) {
+            let should_run = {
+                let lock = LAST_WAKE_AT.get_or_init(|| Mutex::new(None));
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                should_handle_wake(&mut guard, Instant::now(), WAKE_COOLDOWN)
+            };
+            if !should_run {
+                return;
+            }
             STATE.with(|cell| {
                 if let Some(ref mut st) = *cell.borrow_mut() {
                     // Force fresh AXObserver + AXManualAccessibility after macOS sleep/wake
@@ -4371,7 +4391,7 @@ define_class!(
             match crate::update::spawn_detached_self_update() {
                 Ok(()) => {
                     daemon_log("1-click update launched from menu bar");
-                    send_macos_notification(
+                    crate::update::send_macos_notification(
                         "agy-ghost-prompt",
                         "Installing update in the background…",
                     );
@@ -4379,7 +4399,7 @@ define_class!(
                 Err(e) => {
                     UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
                     daemon_log(&format!("failed to launch 1-click update: {}", e));
-                    send_macos_notification(
+                    crate::update::send_macos_notification(
                         "agy-ghost-prompt",
                         "Could not start updater: run `agy-ghost-prompt update` in Terminal.",
                     );
@@ -5288,5 +5308,27 @@ mod tests {
         }
         assert!(!is_insert_in_flight());
         let _guard2 = try_acquire_insert_guard().expect("re-acquire succeeds after drop");
+    }
+
+    #[test]
+    fn wake_cooldown_suppresses_back_to_back_bursts() {
+        let mut last = None;
+        let t0 = Instant::now();
+        assert!(should_handle_wake(&mut last, t0, WAKE_COOLDOWN));
+        assert!(!should_handle_wake(
+            &mut last,
+            t0 + Duration::from_secs(1),
+            WAKE_COOLDOWN
+        ));
+        assert!(!should_handle_wake(
+            &mut last,
+            t0 + Duration::from_millis(4900),
+            WAKE_COOLDOWN
+        ));
+        assert!(should_handle_wake(
+            &mut last,
+            t0 + Duration::from_millis(5100),
+            WAKE_COOLDOWN
+        ));
     }
 }
