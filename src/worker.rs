@@ -1,8 +1,9 @@
 use crate::config::load_config;
 use crate::hook::{
-    append_log, build_prompt, extract_recent_dialogue, finalize_window_title, next_request_id,
-    parse_suggestions_checked, resolve_agy_bin, resolve_conversation_meta_with_rpc,
-    ParsedSuggestions, TitleResolution, INTERNAL_ENV, SUGGESTIONS_SCHEMA,
+    append_log, build_prompt, count_user_turns_fast, extract_recent_dialogue,
+    finalize_window_title, next_request_id, parse_suggestions_checked, resolve_agy_bin,
+    resolve_conversation_meta_with_rpc, ParsedSuggestions, TitleResolution, INTERNAL_ENV,
+    SUGGESTIONS_SCHEMA,
 };
 use crate::learning;
 use crate::state::{
@@ -691,11 +692,11 @@ fn process_job(slot: usize, warm: &mut Option<WarmAgy>, queue: &SharedQueue, ite
         .as_ref()
         .map(|m| m.project_id.as_str())
         .unwrap_or("");
-    let ws = crate::workspace::collect_workspace_snapshot(
+    let ws = crate::workspace::collect_workspace_snapshot_from_content(
         &job.workspace_paths,
         &job.cwd,
         uris,
-        &job.transcript_path,
+        &snap.latest_turn_jsonl,
         cfg.workspace_context,
         cfg.direct_action_chip,
     );
@@ -845,11 +846,13 @@ fn process_job(slot: usize, warm: &mut Option<WarmAgy>, queue: &SharedQueue, ite
         return;
     }
 
-    if let Some(after) = extract_recent_dialogue(&job.transcript_path) {
-        if after.user_turn_count > snap.user_turn_count {
+    if let Some(after_turns) =
+        count_user_turns_fast(&job.transcript_path, snap.transcript_file_len, snap.user_turn_count)
+    {
+        if after_turns > snap.user_turn_count {
             append_log(&format!(
                 "discard stale suggestion [w{}] for {:?} (user already sent turn {})",
-                slot, pre_title, after.user_turn_count
+                slot, pre_title, after_turns
             ));
             return;
         }

@@ -8,9 +8,10 @@ use crate::state::{
 use crate::stats;
 use crate::worker::{self, WorkerJob};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
@@ -143,14 +144,22 @@ pub fn append_log(msg: &str) {
 /// Fast synchronous entrypoint for Antigravity's PreInvocation hook.
 /// Clears any previous turn's suggestion for this conversation immediately so
 /// nothing stale appears while the agent is actively running.
+const MAX_HOOK_STDIN_BYTES: u64 = 256 * 1024;
+const MAX_LATEST_TURN_BYTES: usize = 512 * 1024;
+
+fn read_bounded_reader<R: Read>(reader: R, max_bytes: u64) -> String {
+    let mut buf = String::new();
+    let _ = reader.take(max_bytes).read_to_string(&mut buf);
+    buf
+}
+
 pub fn run_clear_hook() {
     if std::env::var(INTERNAL_ENV).is_ok() {
         println!("{{}}");
         return;
     }
 
-    let mut buf = String::new();
-    let _ = io::stdin().read_to_string(&mut buf);
+    let buf = read_bounded_reader(io::stdin(), MAX_HOOK_STDIN_BYTES);
 
     if let Ok(input) = serde_json::from_str::<StopHookInput>(&buf) {
         if !input.conversation_id.is_empty() {
@@ -174,8 +183,7 @@ pub fn run_hook() {
         return;
     }
 
-    let mut buf = String::new();
-    let _ = io::stdin().read_to_string(&mut buf);
+    let buf = read_bounded_reader(io::stdin(), MAX_HOOK_STDIN_BYTES);
 
     if let Ok(input) = serde_json::from_str::<StopHookInput>(&buf) {
         let should_run = input.termination_reason.is_empty()
@@ -261,6 +269,8 @@ pub struct DialogueSnapshot {
     pub recent_user_messages: String,
     pub user_turn_count: usize,
     pub topic_pivoted: bool,
+    pub latest_turn_jsonl: String,
+    pub transcript_file_len: u64,
 }
 
 const EXPLICIT_PIVOT_CUES: &[&str] = &[
@@ -320,51 +330,78 @@ struct Exchange {
     assistant: String,
 }
 
-pub fn extract_recent_dialogue_from_str(content: &str) -> Option<DialogueSnapshot> {
+pub fn extract_recent_dialogue_from_reader<R: BufRead>(
+    mut reader: R,
+    transcript_file_len: u64,
+) -> Option<DialogueSnapshot> {
     let mut exchanges: Vec<Exchange> = Vec::new();
     let mut user_msgs: Vec<String> = Vec::new();
     let mut latest_assistant_message = String::new();
     let mut user_turn_count = 0usize;
+    let mut latest_turn_jsonl = String::new();
+    let mut line = String::with_capacity(4096);
 
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() {
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        let Ok(step) = serde_json::from_str::<TranscriptStep>(line) else {
-            continue;
-        };
-        if step.step_type == "USER_INPUT" && !step.content.trim().is_empty() {
-            let cleaned = strip_user_tags(&step.content);
-            if !cleaned.is_empty() {
-                user_turn_count += 1;
-                user_msgs.push(truncate_chars(&cleaned, 140));
-                exchanges.push(Exchange {
-                    user: cleaned,
-                    assistant: String::new(),
-                });
+        let maybe_user = trimmed.contains("\"USER_INPUT\"");
+        let maybe_planner = trimmed.contains("\"PLANNER_RESPONSE\"");
+        if maybe_user || maybe_planner {
+            if let Ok(step) = serde_json::from_str::<TranscriptStep>(trimmed) {
+                if step.step_type == "USER_INPUT" && !step.content.trim().is_empty() {
+                    let cleaned = strip_user_tags(&step.content);
+                    if !cleaned.is_empty() {
+                        user_turn_count += 1;
+                        user_msgs.push(truncate_chars(&cleaned, 140));
+                        exchanges.push(Exchange {
+                            user: cleaned,
+                            assistant: String::new(),
+                        });
+                        latest_turn_jsonl.clear();
+                        if trimmed.len() < MAX_LATEST_TURN_BYTES {
+                            latest_turn_jsonl.push_str(trimmed);
+                            latest_turn_jsonl.push('\n');
+                        }
+                        continue;
+                    }
+                } else if step.step_type == "PLANNER_RESPONSE" && !step.content.trim().is_empty() {
+                    let trimmed_content = step.content.trim();
+                    latest_assistant_message = truncate_chars(trimmed_content, 1400);
+                    if exchanges.is_empty() {
+                        exchanges.push(Exchange::default());
+                    }
+                    let last_ex = exchanges.last_mut().unwrap();
+                    if trimmed_content.chars().count() < 40 && !last_ex.assistant.is_empty() {
+                        let tail: String = last_ex
+                            .assistant
+                            .chars()
+                            .rev()
+                            .take(260)
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect();
+                        last_ex.assistant = format!("{}\n{}", tail, trimmed_content);
+                    } else {
+                        last_ex.assistant = trimmed_content.to_string();
+                    }
+                }
             }
-        } else if step.step_type == "PLANNER_RESPONSE" && !step.content.trim().is_empty() {
-            let trimmed = step.content.trim();
-            latest_assistant_message = truncate_chars(trimmed, 1400);
-            if exchanges.is_empty() {
-                exchanges.push(Exchange::default());
-            }
-            let last_ex = exchanges.last_mut().unwrap();
-            if trimmed.chars().count() < 40 && !last_ex.assistant.is_empty() {
-                let tail: String = last_ex
-                    .assistant
-                    .chars()
-                    .rev()
-                    .take(260)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect();
-                last_ex.assistant = format!("{}\n{}", tail, trimmed);
-            } else {
-                last_ex.assistant = trimmed.to_string();
-            }
+        }
+        // Keep trailing turn lines (including TOOL_RESULT / errors) for workspace.rs without re-reading the file.
+        if !exchanges.is_empty() && latest_turn_jsonl.len() + trimmed.len() < MAX_LATEST_TURN_BYTES
+        {
+            latest_turn_jsonl.push_str(trimmed);
+            latest_turn_jsonl.push('\n');
         }
     }
 
@@ -411,7 +448,14 @@ pub fn extract_recent_dialogue_from_str(content: &str) -> Option<DialogueSnapsho
         recent_user_messages,
         user_turn_count,
         topic_pivoted,
+        latest_turn_jsonl,
+        transcript_file_len,
     })
+}
+
+#[cfg(test)]
+pub fn extract_recent_dialogue_from_str(content: &str) -> Option<DialogueSnapshot> {
+    extract_recent_dialogue_from_reader(io::Cursor::new(content.as_bytes()), content.len() as u64)
 }
 
 /// Strips markdown clutter/links/code fences into a crisp single-paragraph preview (for Ghost Dock).
@@ -600,8 +644,61 @@ pub fn read_last_assistant_tail_fast(transcript_path: &str) -> Option<String> {
 }
 
 pub fn extract_recent_dialogue(transcript_path: &str) -> Option<DialogueSnapshot> {
-    let content = fs::read_to_string(transcript_path).ok()?;
-    extract_recent_dialogue_from_str(&content)
+    let file = fs::File::open(transcript_path).ok()?;
+    let file_len = file.metadata().ok().map(|m| m.len()).unwrap_or(0);
+    let reader = io::BufReader::with_capacity(64 * 1024, file);
+    extract_recent_dialogue_from_reader(reader, file_len)
+}
+
+fn count_user_turns_in_reader<R: BufRead>(mut reader: R) -> usize {
+    let mut count = 0usize;
+    let mut line = String::with_capacity(4096);
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if !trimmed.contains("\"USER_INPUT\"") {
+            continue;
+        }
+        if let Ok(step) = serde_json::from_str::<TranscriptStep>(trimmed) {
+            if step.step_type == "USER_INPUT"
+                && !step.content.trim().is_empty()
+                && !strip_user_tags(&step.content).is_empty()
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Counts user turns without re-reading the entire transcript: returns `prev_count`
+/// immediately when byte length is unchanged, and scans only newly appended bytes otherwise.
+pub fn count_user_turns_fast(
+    transcript_path: &str,
+    prev_len: u64,
+    prev_count: usize,
+) -> Option<usize> {
+    let cur_len = fs::metadata(transcript_path).ok()?.len();
+    if cur_len == prev_len {
+        return Some(prev_count);
+    }
+    let mut file = fs::File::open(transcript_path).ok()?;
+    if cur_len > prev_len {
+        file.seek(SeekFrom::Start(prev_len)).ok()?;
+        let added = count_user_turns_in_reader(io::BufReader::with_capacity(32 * 1024, file));
+        Some(prev_count.saturating_add(added))
+    } else {
+        Some(count_user_turns_in_reader(io::BufReader::with_capacity(
+            64 * 1024,
+            file,
+        )))
+    }
 }
 
 pub fn clean_single_suggestion(raw: &str, max_chars: usize) -> Option<String> {
@@ -1071,44 +1168,72 @@ pub fn resolve_conversation_id_for_window_title(
     resolve_conversation_id_in_db(&db_path, window_title)
 }
 
-/// Fast read-only lookup of a conversation's latest live title from SQLite (for Ghost Dock display).
-pub fn live_title_for_conversation_fast(conversation_id: &str) -> Option<String> {
-    if conversation_id.is_empty() {
-        return None;
+/// Batch read-only lookup of live conversation titles from SQLite (single open + single query).
+fn live_titles_for_conversations_in_db(db_path: &str, ids: &[&str]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut unique: Vec<&str> = Vec::with_capacity(ids.len().min(64));
+    for id in ids {
+        if !id.is_empty() && !unique.contains(id) {
+            unique.push(id);
+            if unique.len() >= 64 {
+                break;
+            }
+        }
     }
-    let db_path = conversation_summaries_db_path()?;
-    let db = open_sqlite_readonly_safe(&db_path, 40).ok()?;
-    let sql = CString::new(
-        "SELECT title FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
-    )
-    .unwrap();
+    if unique.is_empty() {
+        return out;
+    }
+    let Ok(db) = open_sqlite_readonly_safe(db_path, 40) else {
+        return out;
+    };
+    let placeholders: Vec<String> = (1..=unique.len()).map(|i| format!("?{}", i)).collect();
+    let sql_str = format!(
+        "SELECT conversation_id, title FROM conversation_summaries WHERE conversation_id IN ({})",
+        placeholders.join(",")
+    );
+    let Ok(sql) = CString::new(sql_str) else {
+        unsafe { sqlite3_close(db) };
+        return out;
+    };
     let mut stmt: *mut c_void = ptr::null_mut();
     if unsafe { sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) } != SQLITE_OK
         || stmt.is_null()
     {
         unsafe { sqlite3_close(db) };
-        return None;
+        return out;
     }
-    let title = if let Ok(c_id) = CString::new(conversation_id) {
-        unsafe { sqlite3_bind_text(stmt, 1, c_id.as_ptr(), -1, SQLITE_TRANSIENT) };
-        if unsafe { sqlite3_step(stmt) } == SQLITE_ROW {
-            let t = col_str(stmt, 0);
-            if is_generic_window_title(&t) {
-                None
-            } else {
-                Some(t)
+    for (idx, id) in unique.iter().enumerate() {
+        if let Ok(c_id) = CString::new(*id) {
+            unsafe {
+                sqlite3_bind_text(stmt, (idx + 1) as c_int, c_id.as_ptr(), -1, SQLITE_TRANSIENT);
             }
-        } else {
-            None
         }
-    } else {
-        None
-    };
+    }
+    while unsafe { sqlite3_step(stmt) } == SQLITE_ROW {
+        let cid = col_str(stmt, 0);
+        let t = col_str(stmt, 1);
+        if !cid.is_empty() && !is_generic_window_title(&t) {
+            out.insert(cid, t);
+        }
+    }
     unsafe {
         sqlite3_finalize(stmt);
         sqlite3_close(db);
     }
-    title
+    out
+}
+
+pub fn live_titles_for_conversations_fast(ids: &[&str]) -> HashMap<String, String> {
+    let Some(db_path) = conversation_summaries_db_path() else {
+        return HashMap::new();
+    };
+    live_titles_for_conversations_in_db(&db_path, ids)
+}
+
+/// Fast read-only lookup of a conversation's latest live title from SQLite (for Ghost Dock display).
+#[allow(dead_code)]
+pub fn live_title_for_conversation_fast(conversation_id: &str) -> Option<String> {
+    live_titles_for_conversations_fast(&[conversation_id]).remove(conversation_id)
 }
 
 /// Fast read-only set of top-level conversations currently marked `RUNNING` in SQLite.
@@ -1729,11 +1854,11 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
         .as_ref()
         .map(|m| m.project_id.as_str())
         .unwrap_or("");
-    let ws = crate::workspace::collect_workspace_snapshot(
+    let ws = crate::workspace::collect_workspace_snapshot_from_content(
         &[],
         "",
         uris,
-        transcript_path,
+        &snap.latest_turn_jsonl,
         cfg.workspace_context,
         cfg.direct_action_chip,
     );
@@ -1786,11 +1911,13 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
     );
 
     // If user already sent a newer message while generation was running, discard stale suggestion
-    if let Some(after) = extract_recent_dialogue(transcript_path) {
-        if after.user_turn_count > snap.user_turn_count {
+    if let Some(after_turns) =
+        count_user_turns_fast(transcript_path, snap.transcript_file_len, snap.user_turn_count)
+    {
+        if after_turns > snap.user_turn_count {
             append_log(&format!(
                 "discard stale suggestion for {:?} (user already sent turn {})",
-                pre_title, after.user_turn_count
+                pre_title, after_turns
             ));
             return;
         }
@@ -2360,5 +2487,107 @@ mod tests {
         assert!(!out2.success);
         assert!(out2.timed_out);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn streaming_dialogue_populates_latest_turn_and_fast_turn_counter() {
+        let path = std::env::temp_dir().join(format!(
+            "agy-ghost-stream-turn-{}-{}.jsonl",
+            std::process::id(),
+            now_secs()
+        ));
+        let initial = "\
+{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>First old topic</USER_REQUEST>\"}\n\
+{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Old answer\"}\n\
+{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Second active topic</USER_REQUEST>\"}\n\
+{\"type\":\"TOOL_RESULT\",\"content\":\"error: build failed\"}\n\
+{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Updated report.md\"}\n";
+        fs::write(&path, initial).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+
+        let snap = extract_recent_dialogue(&path_str).expect("snapshot");
+        assert_eq!(snap.user_turn_count, 2);
+        assert_eq!(snap.transcript_file_len, initial.len() as u64);
+        assert!(snap.latest_turn_jsonl.contains("Second active topic"));
+        assert!(snap.latest_turn_jsonl.contains("TOOL_RESULT"));
+        assert!(!snap.latest_turn_jsonl.contains("First old topic"));
+
+        assert_eq!(
+            count_user_turns_fast(&path_str, snap.transcript_file_len, snap.user_turn_count),
+            Some(2)
+        );
+
+        let appended = format!(
+            "{}{{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Third turn</USER_REQUEST>\"}}\n",
+            initial
+        );
+        fs::write(&path, &appended).unwrap();
+        assert_eq!(
+            count_user_turns_fast(&path_str, snap.transcript_file_len, snap.user_turn_count),
+            Some(3)
+        );
+
+        let shrunk = "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Reset</USER_REQUEST>\"}\n";
+        fs::write(&path, shrunk).unwrap();
+        assert_eq!(
+            count_user_turns_fast(&path_str, snap.transcript_file_len, snap.user_turn_count),
+            Some(1)
+        );
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn batch_live_titles_query_resolves_multiple_conversations_in_one_open() {
+        let path = std::env::temp_dir().join(format!(
+            "agy-ghost-batch-titles-{}-{}.db",
+            std::process::id(),
+            now_secs()
+        ));
+        let path_str = path.to_string_lossy().into_owned();
+        let c_path = CString::new(path_str.as_str()).unwrap();
+        let mut db: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                sqlite3_open_v2(
+                    c_path.as_ptr(),
+                    &mut db,
+                    SQLITE_OPEN_READWRITE | 0x0000_0004,
+                    ptr::null(),
+                )
+            },
+            SQLITE_OK
+        );
+        for stmt_sql in [
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);",
+            "INSERT INTO conversation_summaries VALUES ('c1', 'Alpha Chat');",
+            "INSERT INTO conversation_summaries VALUES ('c2', 'Beta Chat');",
+            "INSERT INTO conversation_summaries VALUES ('c3', 'New Conversation');",
+        ] {
+            let c_sql = CString::new(stmt_sql).unwrap();
+            let mut stmt: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                unsafe { sqlite3_prepare_v2(db, c_sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) },
+                SQLITE_OK
+            );
+            assert_eq!(unsafe { sqlite3_step(stmt) }, SQLITE_DONE);
+            unsafe { sqlite3_finalize(stmt) };
+        }
+        unsafe { sqlite3_close(db) };
+
+        let got = live_titles_for_conversations_in_db(&path_str, &["c1", "c2", "c3", "c1", ""]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got.get("c1").map(String::as_str), Some("Alpha Chat"));
+        assert_eq!(got.get("c2").map(String::as_str), Some("Beta Chat"));
+        assert!(!got.contains_key("c3"));
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_bounded_reader_caps_input() {
+        let big = "x".repeat(1024);
+        let got = read_bounded_reader(io::Cursor::new(big.as_bytes()), 128);
+        assert_eq!(got.len(), 128);
     }
 }

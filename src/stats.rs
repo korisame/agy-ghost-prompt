@@ -2,6 +2,90 @@ use crate::state::cache_dir;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, OnceLock};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatsEvent {
+    Shown,
+    Cycled,
+    Dismissed,
+    DockOpened,
+    ActionOpened,
+}
+
+const STATS_CHANNEL_CAP: usize = 128;
+const STATS_COALESCE_WINDOW_MS: u64 = 400;
+static ASYNC_STATS_TX: OnceLock<mpsc::SyncSender<StatsEvent>> = OnceLock::new();
+
+fn apply_event(st: &mut LocalStats, ev: StatsEvent) {
+    match ev {
+        StatsEvent::Shown => st.shown_count = st.shown_count.saturating_add(1),
+        StatsEvent::Cycled => st.cycled_count = st.cycled_count.saturating_add(1),
+        StatsEvent::Dismissed => st.dismissed_count = st.dismissed_count.saturating_add(1),
+        StatsEvent::DockOpened => st.dock_opened_count = st.dock_opened_count.saturating_add(1),
+        StatsEvent::ActionOpened => {
+            st.action_opened_count = st.action_opened_count.saturating_add(1);
+        }
+    }
+}
+
+fn async_stats_sender() -> &'static mpsc::SyncSender<StatsEvent> {
+    ASYNC_STATS_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<StatsEvent>(STATS_CHANNEL_CAP);
+        let _ = std::thread::Builder::new()
+            .name("agy-ghost-stats".to_string())
+            .spawn(move || {
+                let mut batch: Vec<StatsEvent> = Vec::with_capacity(16);
+                while let Ok(first) = rx.recv() {
+                    batch.clear();
+                    batch.push(first);
+                    let deadline = std::time::Instant::now()
+                        + Duration::from_millis(STATS_COALESCE_WINDOW_MS);
+                    while batch.len() < 64 {
+                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        match rx.recv_timeout(rem) {
+                            Ok(ev) => batch.push(ev),
+                            Err(_) => break,
+                        }
+                    }
+                    mutate_stats(|st| {
+                        for &ev in &batch {
+                            apply_event(st, ev);
+                        }
+                    });
+                }
+            });
+        tx
+    })
+}
+
+pub fn record_async(ev: StatsEvent) {
+    let _ = async_stats_sender().try_send(ev);
+}
+
+pub fn record_shown_async() {
+    record_async(StatsEvent::Shown);
+}
+
+pub fn record_cycled_async() {
+    record_async(StatsEvent::Cycled);
+}
+
+pub fn record_dismissed_async() {
+    record_async(StatsEvent::Dismissed);
+}
+
+pub fn record_dock_opened_async() {
+    record_async(StatsEvent::DockOpened);
+}
+
+pub fn record_action_opened_async() {
+    record_async(StatsEvent::ActionOpened);
+}
 
 const MAX_RECENT_ACCEPTED: usize = 24;
 const MAX_RECENT_LATENCIES: usize = 48;
@@ -128,27 +212,9 @@ fn mutate_stats<F: FnOnce(&mut LocalStats)>(f: F) {
     });
 }
 
-pub fn record_shown() {
-    mutate_stats(|st| {
-        st.shown_count = st.shown_count.saturating_add(1);
-    });
-}
-
 pub fn record_accepted(text: &str, sent: bool) {
     mutate_stats(|st| {
         st.push_accepted(text, sent);
-    });
-}
-
-pub fn record_cycled() {
-    mutate_stats(|st| {
-        st.cycled_count = st.cycled_count.saturating_add(1);
-    });
-}
-
-pub fn record_dismissed() {
-    mutate_stats(|st| {
-        st.dismissed_count = st.dismissed_count.saturating_add(1);
     });
 }
 
@@ -157,18 +223,6 @@ pub fn record_word_accepted(chunk: &str) {
     mutate_stats(|st| {
         st.word_accepted_count = st.word_accepted_count.saturating_add(1);
         st.total_accepted_chars = st.total_accepted_chars.saturating_add(len);
-    });
-}
-
-pub fn record_action_opened() {
-    mutate_stats(|st| {
-        st.action_opened_count = st.action_opened_count.saturating_add(1);
-    });
-}
-
-pub fn record_dock_opened() {
-    mutate_stats(|st| {
-        st.dock_opened_count = st.dock_opened_count.saturating_add(1);
     });
 }
 
@@ -302,5 +356,21 @@ mod tests {
         assert_eq!(loaded, st);
         assert_eq!(loaded.avg_generation_ms(), Some(1700));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn apply_event_updates_all_async_counters() {
+        let mut st = LocalStats::default();
+        apply_event(&mut st, StatsEvent::Shown);
+        apply_event(&mut st, StatsEvent::Shown);
+        apply_event(&mut st, StatsEvent::Cycled);
+        apply_event(&mut st, StatsEvent::Dismissed);
+        apply_event(&mut st, StatsEvent::DockOpened);
+        apply_event(&mut st, StatsEvent::ActionOpened);
+        assert_eq!(st.shown_count, 2);
+        assert_eq!(st.cycled_count, 1);
+        assert_eq!(st.dismissed_count, 1);
+        assert_eq!(st.dock_opened_count, 1);
+        assert_eq!(st.action_opened_count, 1);
     }
 }

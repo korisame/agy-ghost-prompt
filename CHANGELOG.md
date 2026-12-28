@@ -2,6 +2,16 @@
 
 All notable changes to `agy-ghost-prompt` are documented here.
 
+## [v0.6.8] - 2026-12-28
+
+### Performance, Security & Reliability
+- **Patched `serde_json` and `serde` dependencies**: includes `serde_json 1.0.157` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`) and unyanked `serde`/`serde_core`/`serde_derive 1.0.230` in released binaries.
+- **Single-pass streaming transcript parsing (`src/hook.rs`, `src/workspace.rs`, `src/worker.rs`)**: stream `transcript.jsonl` once with `BufReader` and pass the capped `latest_turn_jsonl` (up to 512 KB) to `workspace.rs`, eliminating two extra full-file reads per turn; replace post-generation full re-parse with incremental byte-offset `count_user_turns_fast`.
+- **Batched Ghost Dock SQLite title lookup (`src/hook.rs`, `src/dock.rs`)**: replaced up to 36 sequential SQLite opens on the main AppKit thread with a single parameterized `IN (...)` query (`live_titles_for_conversations_fast`).
+- **Coalesced async stats writer (`src/stats.rs`, `src/overlay/mod.rs`, `src/dock.rs`)**: replaced per-event OS thread spawns with a single bounded `agy-ghost-stats` writer thread that batches updates in a 400ms window to cut `kqueue` wakeups and lock contention.
+- **Re-entrancy-safe `STATE` access and boundary hardening (`src/overlay/mod.rs`, `src/hook.rs`, `src/workspace.rs`)**: switched AppKit/timer callbacks to `try_borrow_mut()` / `try_borrow()` with automatic reschedule, capped hook `stdin` reads at 256 KB, and resolved `git` from fixed absolute paths (`/usr/bin/git`, `/opt/homebrew/bin/git`, `/usr/local/bin/git`).
+- **Modularized `src/overlay/` and hardened CI (`.github/workflows/ci.yml`)**: split `overlay.rs` into `inline`, `tap`, `ui`, `menubar`, and `mod` submodules; added `cargo-audit` security checks on every push/PR and gated `macos-build-and-test` to PRs and `workflow_dispatch` to avoid `macos-latest` arm64 runner queue timeouts on pushes.
+
 ## [v0.6.7] - 2026-12-28
 
 ### Operational Robustness, Privacy & FFI

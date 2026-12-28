@@ -172,7 +172,10 @@ fn update_config_live<F: FnOnce(&mut UserConfig)>(mtm: MainThreadMarker, f: F) {
         return;
     }
     STATE.with(|cell| {
-        if let Some(ref mut st) = *cell.borrow_mut() {
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return;
+        };
+        if let Some(ref mut st) = *borrow {
             st.user_config = cfg.clone();
             st.config_mtime = fs::metadata(config_path()).ok().and_then(|m| m.modified().ok());
             sync_menubar(mtm, st);
@@ -332,8 +335,10 @@ pub fn request_open_dock_from_ui() {
 
 pub fn request_toast_hide() {
     STATE.with(|cell| {
-        if let Some(ref mut st) = *cell.borrow_mut() {
-            st.toast_ui.hide();
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            if let Some(ref mut st) = *borrow {
+                st.toast_ui.hide();
+            }
         }
     });
 }
@@ -352,7 +357,9 @@ pub fn request_dock_click_dispatch() {
     let mut toasts: Vec<(String, ToastKind)> = Vec::new();
 
     STATE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return;
+        };
         let Some(ref mut st) = *borrow else {
             return;
         };
@@ -480,7 +487,9 @@ pub fn request_dock_click_dispatch() {
 
 fn toggle_ghost_dock(mtm: MainThreadMarker, force_open: bool) {
     let opened = STATE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return false;
+        };
         let Some(ref mut st) = *borrow else {
             return false;
         };
@@ -502,7 +511,7 @@ fn toggle_ghost_dock(mtm: MainThreadMarker, force_open: bool) {
         true
     });
     if opened {
-        std::thread::spawn(stats::record_dock_opened);
+        stats::record_dock_opened_async();
     }
 }
 
@@ -591,7 +600,9 @@ fn sync_menubar(mtm: MainThreadMarker, st: &mut DaemonState) {
 
 fn schedule_refresh(delay_secs: f64) {
     STATE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return;
+        };
         let Some(ref mut st) = *borrow else {
             return;
         };
@@ -869,7 +880,9 @@ fn process_key_event_on_main(mtm: MainThreadMarker, keycode: i64, flags: u64) {
     let mut stat_dismissed = false;
 
     STATE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return;
+        };
         let Some(ref mut st) = *borrow else {
             return;
         };
@@ -1283,8 +1296,10 @@ fn process_key_event_on_main(mtm: MainThreadMarker, keycode: i64, flags: u64) {
     if let Some((msg, kind)) = dock_toast {
         let dark = detect_dark_mode(mtm);
         STATE.with(|cell| {
-            if let Some(ref mut st) = *cell.borrow_mut() {
-                st.toast_ui.show(mtm, &msg, kind, dark);
+            if let Ok(mut borrow) = cell.try_borrow_mut() {
+                if let Some(ref mut st) = *borrow {
+                    st.toast_ui.show(mtm, &msg, kind, dark);
+                }
             }
         });
     }
@@ -1298,10 +1313,10 @@ fn process_key_event_on_main(mtm: MainThreadMarker, keycode: i64, flags: u64) {
         });
     }
     if stat_cycled {
-        std::thread::spawn(stats::record_cycled);
+        stats::record_cycled_async();
     }
     if stat_dismissed {
-        std::thread::spawn(stats::record_dismissed);
+        stats::record_dismissed_async();
     }
     if let Some((cid, txt, pk)) = dismissed_learning {
         std::thread::spawn(move || learning::record_dismissed_offer(&cid, &txt, pk.as_deref()));
@@ -1419,17 +1434,25 @@ fn refresh_overlay(mtm: MainThreadMarker) {
     let mut newly_shown = false;
     let mut refresh_prefs = false;
 
+    let mut busy = false;
     STATE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            busy = true;
+            return;
+        };
         let Some(ref mut st) = *borrow else {
             return;
         };
         refresh_overlay_inner(mtm, st, &mut newly_shown, &mut refresh_prefs);
         publish_tap_snapshot(st);
     });
+    if busy {
+        schedule_refresh(0.02);
+        return;
+    }
 
     if newly_shown {
-        std::thread::spawn(stats::record_shown);
+        stats::record_shown_async();
     }
     if refresh_prefs {
         prefs::refresh_if_open(mtm);
@@ -2009,8 +2032,13 @@ define_class!(
             // Immediate pass + bounded cold-launch/Space settle for window activation
             if ax::frontmost_antigravity_pid().is_none() {
                 let any_running = ax::any_antigravity_pid().is_some();
+                let mut busy = false;
                 STATE.with(|cell| {
-                    if let Some(ref mut st) = *cell.borrow_mut() {
+                    let Ok(mut borrow) = cell.try_borrow_mut() else {
+                        busy = true;
+                        return;
+                    };
+                    if let Some(ref mut st) = *borrow {
                         st.hide_all_composer_overlays();
                         st.ax_rearm_attempts = 0;
                         st.last_window_title.clear();
@@ -2020,15 +2048,23 @@ define_class!(
                         publish_tap_snapshot(st);
                     }
                 });
+                if busy {
+                    schedule_refresh(0.02);
+                }
             } else {
+                let mut busy = false;
                 STATE.with(|cell| {
-                    if let Some(ref mut st) = *cell.borrow_mut() {
+                    let Ok(mut borrow) = cell.try_borrow_mut() else {
+                        busy = true;
+                        return;
+                    };
+                    if let Some(ref mut st) = *borrow {
                         st.ax_rearm_attempts = 0;
                         publish_tap_snapshot(st);
                     }
                 });
                 reenable_event_tap_now(false);
-                schedule_refresh(0.06);
+                schedule_refresh(if busy { 0.02 } else { 0.06 });
             }
         }
 
@@ -2042,8 +2078,13 @@ define_class!(
             if !should_run {
                 return;
             }
+            let mut busy = false;
             STATE.with(|cell| {
-                if let Some(ref mut st) = *cell.borrow_mut() {
+                let Ok(mut borrow) = cell.try_borrow_mut() else {
+                    busy = true;
+                    return;
+                };
+                if let Some(ref mut st) = *borrow {
                     // Force fresh AXObserver + AXManualAccessibility after macOS sleep/wake
                     st.ax_observer = None;
                     st.ax_rearm_attempts = 0;
@@ -2053,6 +2094,10 @@ define_class!(
                 }
             });
             reenable_event_tap_now(true);
+            if busy {
+                schedule_refresh(0.02);
+                return;
+            }
             daemon_log("wake detected; re-enabled event tap, reset AXObserver, scheduling worker pre-warm");
             crate::worker::request_wake_recycle();
             std::thread::spawn(|| {
@@ -2086,7 +2131,9 @@ define_class!(
                 return;
             }
             let payload = STATE.with(|cell| {
-                let mut borrow = cell.borrow_mut();
+                let Ok(mut borrow) = cell.try_borrow_mut() else {
+                    return None;
+                };
                 let st = borrow.as_mut()?;
                 let p = accept_active_at_index(st, tag as usize, false);
                 publish_tap_snapshot(st);
@@ -2100,9 +2147,9 @@ define_class!(
         #[unsafe(method(onActionChipClick:))]
         fn on_action_chip_click(&self, _sender: &NSButton) {
             let path = STATE.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .and_then(|st| st.active_action.as_ref().map(|(_, c)| c.path.clone()))
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().and_then(|st| st.active_action.as_ref().map(|(_, c)| c.path.clone())))
             });
             if let Some(p) = path {
                 std::thread::spawn(move || {

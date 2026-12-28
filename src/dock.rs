@@ -1013,12 +1013,22 @@ impl DockUI {
         running_ids: &HashSet<String>,
         now: u64,
     ) -> Vec<DockItem> {
-        let entries = active_entries_sorted(ghost_state, now, max_age);
-        entries
+        let entries: Vec<_> = active_entries_sorted(ghost_state, now, max_age)
             .into_iter()
             .take(36)
+            .collect();
+        let ids: Vec<&str> = entries
+            .iter()
+            .map(|e| e.conversation_id.as_str())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let live_titles = hook::live_titles_for_conversations_fast(&ids);
+        entries
+            .into_iter()
             .map(|e| {
-                let live_title = hook::live_title_for_conversation_fast(&e.conversation_id)
+                let live_title = live_titles
+                    .get(&e.conversation_id)
+                    .cloned()
                     .or_else(|| e.window_title.clone())
                     .filter(|t| !is_generic_window_title(t))
                     .unwrap_or_else(|| "Untitled conversation".to_string());
@@ -2757,7 +2767,7 @@ pub fn open_action_path(path: &str) -> bool {
     }
     let ok = Command::new("/usr/bin/open").arg(&canon).spawn().is_ok();
     if ok {
-        std::thread::spawn(stats::record_action_opened);
+        stats::record_action_opened_async();
     }
     ok
 }

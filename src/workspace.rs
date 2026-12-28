@@ -275,6 +275,15 @@ fn push_sample(out: &mut Vec<String>, path: &str) {
     }
 }
 
+fn resolve_git_bin() -> &'static str {
+    for cand in ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"] {
+        if Path::new(cand).is_file() {
+            return cand;
+        }
+    }
+    "git"
+}
+
 /// Runs `git --no-optional-locks status --porcelain=v2 --branch` with a strict 150ms deadline
 /// and 16 KB stdout cap so even huge monorepos never stall or block on pipe buffers.
 pub fn collect_git_pulse(repo_root: &Path) -> Option<GitPulse> {
@@ -284,7 +293,7 @@ pub fn collect_git_pulse(repo_root: &Path) -> Option<GitPulse> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "repo".to_string());
 
-    let mut child = Command::new("git")
+    let mut child = Command::new(resolve_git_bin())
         .arg("-C")
         .arg(repo_root)
         .arg("--no-optional-locks")
@@ -697,18 +706,17 @@ pub struct WorkspaceSnapshot {
 }
 
 /// Collects workspace Git pulse, resolved repo name (for per-project learning), and verified
-/// direct-action deliverables from a single read of `transcript_path`.
-pub fn collect_workspace_snapshot(
+/// direct-action deliverables from already-extracted turn JSONL content (zero extra file read).
+pub fn collect_workspace_snapshot_from_content(
     workspace_paths: &[String],
     cwd: &str,
     workspace_uris: &str,
-    transcript_path: &str,
+    transcript_content: &str,
     include_pulse: bool,
     include_deliverables: bool,
 ) -> WorkspaceSnapshot {
-    let transcript_content = fs::read_to_string(transcript_path).unwrap_or_default();
     let deliverables = if include_deliverables {
-        extract_turn_deliverables(&transcript_content)
+        extract_turn_deliverables(transcript_content)
     } else {
         Vec::new()
     };
@@ -724,7 +732,7 @@ pub fn collect_workspace_snapshot(
     }
     candidate_dirs.extend(parse_workspace_uris(workspace_uris));
     if candidate_dirs.is_empty() {
-        candidate_dirs.extend(extract_recent_paths_from_transcript(&transcript_content));
+        candidate_dirs.extend(extract_recent_paths_from_transcript(transcript_content));
     }
 
     let mut repo_name: Option<String> = None;
@@ -745,7 +753,7 @@ pub fn collect_workspace_snapshot(
     }
 
     if include_pulse {
-        if let Some(tool_line) = extract_turn_tool_signal(&transcript_content) {
+        if let Some(tool_line) = extract_turn_tool_signal(transcript_content) {
             lines.push(tool_line);
         }
     }
@@ -761,6 +769,27 @@ pub fn collect_workspace_snapshot(
         repo_name,
         deliverables,
     }
+}
+
+/// Collects workspace Git pulse, resolved repo name, and deliverables from `transcript_path`.
+#[allow(dead_code)]
+pub fn collect_workspace_snapshot(
+    workspace_paths: &[String],
+    cwd: &str,
+    workspace_uris: &str,
+    transcript_path: &str,
+    include_pulse: bool,
+    include_deliverables: bool,
+) -> WorkspaceSnapshot {
+    let transcript_content = fs::read_to_string(transcript_path).unwrap_or_default();
+    collect_workspace_snapshot_from_content(
+        workspace_paths,
+        cwd,
+        workspace_uris,
+        &transcript_content,
+        include_pulse,
+        include_deliverables,
+    )
 }
 
 /// Collects a compact 1-3 line workspace & tool pulse (<10ms) to ground follow-up suggestions
@@ -893,5 +922,12 @@ mod tests {
         assert!(chips[0].is_dir);
         assert_eq!(chips[1].label, "Open summary.pdf");
         assert!(!chips[1].is_dir);
+    }
+
+    #[test]
+    fn resolve_git_bin_finds_valid_git_path() {
+        let bin = resolve_git_bin();
+        assert!(!bin.is_empty());
+        assert!(Path::new(bin).is_file(), "expected git binary at {}", bin);
     }
 }
