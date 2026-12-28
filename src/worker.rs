@@ -1,9 +1,9 @@
 use crate::config::load_config;
 use crate::hook::{
     append_log, build_prompt, count_user_turns_fast, extract_recent_dialogue,
-    finalize_window_title, next_request_id, parse_suggestions_checked, resolve_agy_bin,
-    resolve_conversation_meta_with_rpc, ParsedSuggestions, TitleResolution, INTERNAL_ENV,
-    SUGGESTIONS_SCHEMA,
+    finalize_window_title, helper_empty_cwd, next_request_id, parse_suggestions_checked,
+    resolve_agy_bin, resolve_conversation_meta_with_rpc, ParsedSuggestions, TitleResolution,
+    INTERNAL_ENV, SUGGESTIONS_SCHEMA,
 };
 use crate::learning;
 use crate::state::{
@@ -25,7 +25,54 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const WORKER_POOL_SIZE: usize = 2;
-const MAX_TURNS_PER_SESSION: usize = 6;
+const MAX_TURNS_PER_SESSION: usize = 24;
+const CLI_CLEANUP_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+fn should_run_cli_cleanup(last_epoch: Option<u64>, now: u64) -> bool {
+    match last_epoch {
+        Some(last) => now.saturating_sub(last) >= CLI_CLEANUP_INTERVAL_SECS,
+        None => true,
+    }
+}
+
+/// Runs `agy-cli-cleanup` non-blockingly at most once per day (rate-limited via stamp file)
+/// to prune only aged `empty-cwd` helper CLI sessions (>1 day) without stalling workers.
+fn maybe_trigger_cli_cleanup() {
+    let stamp = cache_dir().join("cli_cleanup.stamp");
+    let now = now_secs();
+    let last = fs::read_to_string(&stamp)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok());
+    if !should_run_cli_cleanup(last, now) {
+        return;
+    }
+    let Ok(home) = std::env::var("HOME") else {
+        return;
+    };
+    let bin = PathBuf::from(home)
+        .join(".local")
+        .join("bin")
+        .join("agy-cli-cleanup");
+    let is_exec = fs::metadata(&bin)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false);
+    if !is_exec {
+        return;
+    }
+    let _ = crate::state::write_file_atomic(&stamp, now.to_string().as_bytes(), 0o600);
+    if let Ok(mut child) = Command::new(&bin)
+        .args(["--apply", "--empty-cwd-only", "--min-age-days", "1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        append_log("triggered daily agy-cli-cleanup for empty-cwd helper DBs (>1d)");
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
 /// Warm stream-json turns typically complete in 3-7s (p95 ~13.5s); cold spawns include
 /// Node/`agy` CLI startup + TLS handshake (13-20s) and need a larger first-turn budget.
 const WARM_ASK_TIMEOUT_SECS: u64 = 20;
@@ -431,10 +478,11 @@ struct WarmAgy {
 
 impl WarmAgy {
     fn spawn(slot: usize, prewarm: bool) -> Option<Self> {
+        maybe_trigger_cli_cleanup();
         let agy_bin = resolve_agy_bin();
         let model = load_config().model;
         let mut child = Command::new(&agy_bin)
-            .current_dir("/tmp")
+            .current_dir(helper_empty_cwd())
             .env(INTERNAL_ENV, "1")
             .args([
                 "--model",
@@ -943,6 +991,7 @@ fn process_job(slot: usize, warm: &mut Option<WarmAgy>, queue: &SharedQueue, ite
 }
 
 pub fn start_worker_thread() {
+    maybe_trigger_cli_cleanup();
     let queue = Arc::new(SharedQueue::new());
 
     // Spawn 2 parallel worker slots: slot 0 pre-warms on startup, slot 1 spawns on demand
@@ -1221,5 +1270,13 @@ mod tests {
         let oversized = vec![b'x'; 200];
         let err = read_capped_socket_line(io::Cursor::new(oversized), 128).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn cli_cleanup_rate_limit_and_turn_cap() {
+        assert_eq!(MAX_TURNS_PER_SESSION, 24);
+        assert!(should_run_cli_cleanup(None, 1000));
+        assert!(!should_run_cli_cleanup(Some(1000), 1000 + CLI_CLEANUP_INTERVAL_SECS - 1));
+        assert!(should_run_cli_cleanup(Some(1000), 1000 + CLI_CLEANUP_INTERVAL_SECS));
     }
 }

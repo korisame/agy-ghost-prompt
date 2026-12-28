@@ -1805,6 +1805,14 @@ struct PrintJsonOutput {
     structured_output: Option<serde_json::Value>,
 }
 
+/// Dedicated empty working directory for helper `agy` invocations so they never
+/// accumulate `/private/tmp` workspace entries in `conversation_summaries.db`.
+pub fn helper_empty_cwd() -> std::path::PathBuf {
+    let dir = cache_dir().join("empty-cwd");
+    let _ = crate::state::ensure_private_dir(&dir);
+    dir
+}
+
 pub fn run_generate(conversation_id: &str, transcript_path: &str) {
     let cfg = load_config();
     let meta = match resolve_conversation_meta_with_rpc(conversation_id, None, None) {
@@ -1891,7 +1899,7 @@ pub fn run_generate(conversation_id: &str, transcript_path: &str) {
 
     let agy_bin = resolve_agy_bin();
     let mut cmd = Command::new(&agy_bin);
-    cmd.current_dir("/tmp")
+    cmd.current_dir(helper_empty_cwd())
         .env(INTERNAL_ENV, "1")
         .arg("--model")
         .arg(&model)
