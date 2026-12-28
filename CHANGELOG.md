@@ -2,6 +2,15 @@
 
 All notable changes to `agy-ghost-prompt` are documented here.
 
+## [v0.6.9] - 2026-12-28
+
+### Reliability & Diagnostics
+- **Extended cold-start and restart re-arm window (`src/overlay/mod.rs`)**: increased bounded `cold_start_rearm_delay` backoff from ~18s to ~61.6s (15 steps, still 0.0% idle CPU once exhausted) and reset `ax_rearm_attempts` automatically when Antigravity's PID changes or when new suggestions arrive in `state.json`.
+- **Eliminated `AXObserver` teardown storms (`src/overlay/mod.rs`)**: preserved healthy observers with full notification registration (`registered_count == total_count`) for the same PID on non-composer views, re-attaching only when missing, partially registered, or after a PID change.
+- **Rate-limited Accessibility diagnostics (`src/overlay/mod.rs`)**: logged rate-limited warnings (60s cooldown) to `daemon.log` when `AXIsProcessTrusted()` becomes `false` or when `AXObserver` fails to attach.
+- **Worker helper directory & session rotation (`src/hook.rs`, `src/worker.rs`)**: dedicated `empty-cwd` helper directory, `MAX_TURNS_PER_SESSION = 24` warm worker rotation, and optional daily `agy-cli-cleanup` trigger.
+- **Test log isolation (`src/state.rs`)**: gated `append_rotated_log` under `#[cfg(test)]` so `cargo test` no longer appends synthetic test lines to live `~/.cache/agy-ghost-prompt/*.log` files.
+
 ## [v0.6.8] - 2026-12-28
 
 ### Performance, Security & Reliability

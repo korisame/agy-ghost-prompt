@@ -13,7 +13,9 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const MAX_AGE_SECS: u64 = DEFAULT_MAX_AGE_SECS; // default 7 days
 const MAX_BY_TITLE_ENTRIES: usize = 100;
+#[cfg(not(test))]
 pub const MAX_LOG_BYTES: u64 = 512 * 1024; // 512 KB cap per log file
+#[cfg(not(test))]
 const LOG_KEEP_BYTES: usize = 256 * 1024; // keep newest 256 KB on rotation
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -414,7 +416,14 @@ pub fn append_rotated_log_with_cap(path: &Path, msg: &str, max_bytes: u64, keep_
 }
 
 pub fn append_rotated_log(path: &Path, msg: &str) {
-    append_rotated_log_with_cap(path, msg, MAX_LOG_BYTES, LOG_KEEP_BYTES);
+    #[cfg(test)]
+    {
+        let _ = (path, msg);
+    }
+    #[cfg(not(test))]
+    {
+        append_rotated_log_with_cap(path, msg, MAX_LOG_BYTES, LOG_KEEP_BYTES);
+    }
 }
 
 pub fn now_secs() -> u64 {

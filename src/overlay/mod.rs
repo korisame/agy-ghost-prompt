@@ -289,6 +289,8 @@ struct DaemonState {
     ax_observer: Option<OwnedAXObserver>,
     /// Bounded retry counter while Antigravity cold-launches after reboot or reloads its renderer.
     ax_rearm_attempts: u32,
+    /// Rate-limits Accessibility/AXObserver warning logs so repeated failures never spam daemon.log.
+    last_ax_warn_at: Option<Instant>,
     /// Bounded post-delete settle window so Electron/Lexical DOM updates are always caught
     /// when text is deleted back to empty (zero polling outside this 800ms window).
     delete_recheck_deadline: Option<Instant>,
@@ -1335,11 +1337,13 @@ fn process_key_event_on_main(mtm: MainThreadMarker, keycode: i64, flags: u64) {
     }
 }
 
-/// Bounded stepped backoff (seconds, ~18s total) for re-arming `AXObserver` and
+/// Bounded stepped backoff (seconds, ~61.6s total) for re-arming `AXObserver` and
 /// `AXManualAccessibility` while Antigravity cold-launches after reboot or recreates
 /// its Electron renderer. Returns `None` once exhausted so idle CPU stays 0.0%.
 fn cold_start_rearm_delay(attempt: u32) -> Option<f64> {
-    const DELAYS: &[f64] = &[0.35, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.0, 2.5, 3.0, 3.0];
+    const DELAYS: &[f64] = &[
+        0.35, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 5.0, 6.0, 8.0, 10.0, 12.0,
+    ];
     DELAYS.get(attempt as usize).copied()
 }
 
@@ -1369,15 +1373,49 @@ fn schedule_cold_rearm(st: &mut DaemonState, max_attempts: Option<u32>) -> bool 
     true
 }
 
+fn should_reattach_observer(
+    current_pid: Option<i32>,
+    registered: usize,
+    total: usize,
+    target_pid: i32,
+) -> bool {
+    current_pid != Some(target_pid) || registered < total
+}
+
+fn should_log_ax_warning(last: &mut Option<Instant>, now: Instant) -> bool {
+    const COOLDOWN: Duration = Duration::from_secs(60);
+    if last.is_some_and(|prev| now.saturating_duration_since(prev) < COOLDOWN) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
 fn ensure_observer_attached(st: &mut DaemonState, pid: i32) {
-    if st.ax_observer.as_ref().map(|o| o.pid) == Some(pid) {
+    let needs_attach = st
+        .ax_observer
+        .as_ref()
+        .map(|o| should_reattach_observer(Some(o.pid), o.registered_count, o.total_count, pid))
+        .unwrap_or(true);
+    if !needs_attach {
         return;
     }
+    if st.ax_observer.as_ref().map(|o| o.pid) != Some(pid) {
+        st.ax_rearm_attempts = 0;
+    }
+    st.ax_observer = None;
     st.ax_observer = ax::attach_ax_observer(pid, ax_observer_callback);
     if let Some(ref obs) = st.ax_observer {
+        st.last_ax_warn_at = None;
         daemon_log(&format!(
             "AXObserver attached to Antigravity pid={} ({}/{} notifications)",
             pid, obs.registered_count, obs.total_count
+        ));
+    } else if should_log_ax_warning(&mut st.last_ax_warn_at, Instant::now()) {
+        daemon_log(&format!(
+            "WARNING: AXObserver attach failed for Antigravity pid={} (AXIsProcessTrusted={})",
+            pid,
+            ax::is_trusted()
         ));
     }
 }
@@ -1474,6 +1512,9 @@ fn refresh_overlay_inner(
         if state_changed {
             st.ghost_state = load_state();
             st.state_mtime = st_mtime;
+            if st.ax_observer.is_none() || st.active.is_none() {
+                st.ax_rearm_attempts = 0;
+            }
             if st.dock_ui.visible {
                 let dark = detect_dark_mode(mtm);
                 let finished = st.dock_ui.reload_preserving_selection(
@@ -1628,11 +1669,17 @@ fn refresh_overlay_inner(
 
         let Some(composer) = ax::inspect_composer(pid) else {
             st.hide_all_composer_overlays();
-            let _ = ax::enable_manual_accessibility(pid);
-            if st.ax_observer.is_none() || st.ax_rearm_attempts == 2 || st.ax_rearm_attempts == 5 {
-                st.ax_observer = None;
-                ensure_observer_attached(st, pid);
+            if !ax::is_trusted() && should_log_ax_warning(&mut st.last_ax_warn_at, Instant::now())
+            {
+                daemon_log(&format!(
+                    "WARNING: AXIsProcessTrusted=false while inspecting Antigravity pid={}; re-grant Accessibility or restart daemon",
+                    pid
+                ));
             }
+            if st.ax_observer.is_none() || st.ax_rearm_attempts <= 3 {
+                let _ = ax::enable_manual_accessibility(pid);
+            }
+            ensure_observer_attached(st, pid);
             schedule_cold_rearm(st, None);
             return;
         };
@@ -2546,6 +2593,7 @@ pub fn run_daemon() {
             update_mtime: initial_update_mtime,
             ax_observer: initial_observer,
             ax_rearm_attempts: 0,
+            last_ax_warn_at: None,
             delete_recheck_deadline: None,
             typing_recheck_deadline: None,
             suppress_until: None,
@@ -2639,14 +2687,36 @@ mod tests {
         let mut total = 0.0;
         let mut count = 0u32;
         while let Some(d) = cold_start_rearm_delay(count) {
-            assert!(d > 0.0 && d <= 3.0);
+            assert!(d > 0.0 && d <= 12.0);
             total += d;
             count += 1;
             assert!(count < 30, "backoff must terminate");
         }
-        assert!((8..=15).contains(&count));
-        assert!((12.0..=25.0).contains(&total));
+        assert!((12..=20).contains(&count));
+        assert!((45.0..=75.0).contains(&total));
         assert!(cold_start_rearm_delay(count).is_none());
+    }
+
+    #[test]
+    fn should_reattach_observer_preserves_healthy_same_pid_observer() {
+        assert!(!should_reattach_observer(Some(1234), 10, 10, 1234));
+    }
+
+    #[test]
+    fn should_reattach_observer_reattaches_on_pid_change_or_partial_registration() {
+        assert!(should_reattach_observer(None, 0, 10, 1234));
+        assert!(should_reattach_observer(Some(1234), 10, 10, 5678));
+        assert!(should_reattach_observer(Some(1234), 7, 10, 1234));
+    }
+
+    #[test]
+    fn ax_warning_cooldown_rate_limits_repeated_failures() {
+        let mut last = None;
+        let t0 = Instant::now();
+        assert!(should_log_ax_warning(&mut last, t0));
+        assert!(!should_log_ax_warning(&mut last, t0 + Duration::from_secs(10)));
+        assert!(!should_log_ax_warning(&mut last, t0 + Duration::from_secs(59)));
+        assert!(should_log_ax_warning(&mut last, t0 + Duration::from_secs(60)));
     }
 
     #[test]
