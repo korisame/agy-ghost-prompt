@@ -2,6 +2,15 @@
 
 All notable changes to `agy-ghost-prompt` are documented here.
 
+## [v0.7.0] - 2026-12-28
+
+### Improvements, Architecture & Release Tooling
+- **Proactive idle pre-warm (`src/worker.rs`, `src/overlay/mod.rs`)**: added a rate-limited (60s) `ensure_warm` worker control nudge triggered on `PreInvocation` (`cancel`) and when Antigravity returns to foreground, warming a missing or stale primary `worker[0]` in the background without ever tearing down an already-fresh session.
+- **Completed-work suppression (`src/hook/mod.rs`)**: strengthened `build_prompt` with `CRITICAL COMPLETED-WORK RULE` so recap turns do not re-suggest actions the assistant just reported as already completed, installed, restarted, pushed, tested, or verified.
+- **Modularized core subsystems (`src/ax/`, `src/hook/`, `src/dock/`, `src/overlay/dispatch.rs`)**: split the four largest monoliths into focused submodules (`ax/{mod,matchers,sidebar,composer}`, `hook/{mod,transcript,sqlite,rpc}`, `dock/{mod,model,toast,exec}`, and `overlay/dispatch`) with zero public API changes and all tests preserved.
+- **Reproducible local release pipeline (`.github/workflows/release.yml`, `scripts/release.sh`)**: moved `Release` workflow to `workflow_dispatch`-only to avoid failing automatic tag-push `macos-latest` runs, and added `scripts/release.sh` with universal + arm64 packaging, `$HOME` leak verification, optional Developer ID signing and notarization, checksum generation, GitHub Release publishing, and Homebrew tap updates.
+- **Developer ID signing preference & polish (`src/install.rs`, `src/main.rs`)**: preferred `Developer ID Application:` over `Apple Development:` when selecting a Keychain signing identity, and removed a legacy em-dash from `status` update output.
+
 ## [v0.6.9] - 2026-12-28
 
 ### Reliability & Diagnostics

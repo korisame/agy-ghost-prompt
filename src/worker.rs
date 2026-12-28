@@ -20,7 +20,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -81,8 +81,11 @@ const PREWARM_TIMEOUT_SECS: u64 = 25;
 const CANCEL_POLL_SLICE_MS: u64 = 150;
 /// Keep warm `agy` process alive for 60 minutes during active work (sleep/wake recycles proactively).
 const MAX_IDLE_SECS: u64 = 3600;
+const ENSURE_WARM_COOLDOWN_SECS: u64 = 60;
 const MAX_QUEUED_JOBS: usize = 24;
 const MAX_SOCKET_LINE_BYTES: usize = 64 * 1024;
+
+static LAST_ENSURE_WARM_SEND_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn read_capped_socket_line<R: BufRead>(
     reader: R,
@@ -150,6 +153,12 @@ struct QueuedJob {
     gen_token: u64,
 }
 
+enum WorkerWake {
+    Job(QueuedJob),
+    Recycle,
+    EnsureWarm,
+}
+
 #[derive(Debug, Default)]
 struct QueueState {
     pending: VecDeque<QueuedJob>,
@@ -157,6 +166,8 @@ struct QueueState {
     /// so superseded in-flight requests abort promptly instead of wasting 15-30s on stale turns.
     generations: HashMap<String, u64>,
     recycle_epoch: u64,
+    ensure_warm_epoch: u64,
+    last_ensure_warm_epoch: u64,
     /// Tracks which worker slots are currently idle with an already-warm `agy` process so single
     /// jobs ALWAYS route to a warm slot instead of waking a cold slot unnecessarily.
     slot_warm: [bool; WORKER_POOL_SIZE],
@@ -164,6 +175,18 @@ struct QueueState {
 }
 
 impl QueueState {
+    fn maybe_bump_ensure_warm(&mut self, now: u64) -> bool {
+        if self.slot_busy[0]
+            || (self.last_ensure_warm_epoch > 0
+                && now.saturating_sub(self.last_ensure_warm_epoch) < ENSURE_WARM_COOLDOWN_SECS)
+        {
+            return false;
+        }
+        self.last_ensure_warm_epoch = now;
+        self.ensure_warm_epoch = self.ensure_warm_epoch.saturating_add(1);
+        true
+    }
+
     fn should_yield_to_warm_slot(&self, slot: usize, has_warm: bool) -> bool {
         if has_warm || self.pending.len() != 1 {
             return false;
@@ -253,12 +276,24 @@ impl SharedQueue {
     fn cancel(&self, conversation_id: &str) {
         if let Ok(mut st) = self.state.lock() {
             let dropped_queued = st.cancel(conversation_id);
+            let nudged = st.maybe_bump_ensure_warm(now_secs());
             if dropped_queued {
                 append_log(&format!(
                     "dropped queued stale job for conversation {}",
                     conversation_id
                 ));
                 stats::record_cancelled();
+            }
+            if nudged {
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    fn request_ensure_warm(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            if st.maybe_bump_ensure_warm(now_secs()) {
+                self.cv.notify_all();
             }
         }
     }
@@ -278,8 +313,15 @@ impl SharedQueue {
     }
 
     /// Blocks with 0.0% CPU on the condition variable until either a job arrives (preferring an
-    /// already-warm idle slot over a cold slot) or `recycle_epoch` advances past `seen_recycle`.
-    fn wait_next(&self, slot: usize, has_warm: bool, seen_recycle: &mut u64) -> Option<QueuedJob> {
+    /// already-warm idle slot over a cold slot), `recycle_epoch` advances, or slot 0 receives a
+    /// rate-limited `ensure_warm` nudge.
+    fn wait_next(
+        &self,
+        slot: usize,
+        has_warm: bool,
+        seen_recycle: &mut u64,
+        seen_ensure_warm: &mut u64,
+    ) -> Option<WorkerWake> {
         let mut st = self.state.lock().ok()?;
         st.slot_busy[slot] = false;
         st.slot_warm[slot] = has_warm;
@@ -288,12 +330,19 @@ impl SharedQueue {
                 *seen_recycle = st.recycle_epoch;
                 st.slot_busy[slot] = true;
                 st.slot_warm[slot] = false;
-                return None; // signal caller to recycle its warm child
+                return Some(WorkerWake::Recycle);
             }
             if !st.pending.is_empty() && !st.should_yield_to_warm_slot(slot, has_warm) {
                 if let Some(item) = st.pending.pop_front() {
                     st.slot_busy[slot] = true;
-                    return Some(item);
+                    return Some(WorkerWake::Job(item));
+                }
+            }
+            if st.ensure_warm_epoch != *seen_ensure_warm {
+                *seen_ensure_warm = st.ensure_warm_epoch;
+                if slot == 0 {
+                    st.slot_busy[slot] = true;
+                    return Some(WorkerWake::EnsureWarm);
                 }
             }
             st = self.cv.wait(st).ok()?;
@@ -338,6 +387,29 @@ pub fn try_cancel(conversation_id: &str) -> bool {
     .to_string();
     line.push('\n');
     stream.write_all(line.as_bytes()).is_ok()
+}
+
+/// Silently nudges primary worker[0] to pre-warm if missing or stale after long idle,
+/// without ever recycling an already-fresh warm worker. Rate-limited client-side to 60s.
+pub fn request_ensure_warm_async() {
+    let now = now_secs();
+    let prev = LAST_ENSURE_WARM_SEND_EPOCH.load(Ordering::Acquire);
+    if prev > 0 && now.saturating_sub(prev) < ENSURE_WARM_COOLDOWN_SECS {
+        return;
+    }
+    if LAST_ENSURE_WARM_SEND_EPOCH
+        .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    std::thread::spawn(|| {
+        let sock = socket_path();
+        if let Ok(mut stream) = UnixStream::connect(&sock) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+            let _ = stream.write_all(b"{\"control\":\"ensure_warm\"}\n");
+        }
+    });
 }
 
 /// Proactively asks the worker pool to recycle and pre-warm `agy` in the background after
@@ -1005,17 +1077,38 @@ pub fn start_worker_thread() {
                 None
             };
             let mut seen_recycle = 0u64;
+            let mut seen_ensure_warm = 0u64;
             loop {
                 let has_warm = warm.as_ref().is_some_and(|w| !w.poisoned);
-                match q.wait_next(slot, has_warm, &mut seen_recycle) {
-                    Some(item) => process_job(slot, &mut warm, &q, &item),
-                    None => {
+                match q.wait_next(slot, has_warm, &mut seen_recycle, &mut seen_ensure_warm) {
+                    Some(WorkerWake::Job(item)) => process_job(slot, &mut warm, &q, &item),
+                    Some(WorkerWake::Recycle) => {
                         drop(warm.take());
                         if slot == 0 {
                             append_log("proactive wake recycle: pre-warming primary worker[0]");
                             warm = WarmAgy::spawn(slot, true);
                         }
                     }
+                    Some(WorkerWake::EnsureWarm) => {
+                        if slot != 0 {
+                            continue;
+                        }
+                        let cfg = load_config();
+                        if cfg.paused {
+                            continue;
+                        }
+                        let now = now_secs();
+                        let needs_warm = warm
+                            .as_ref()
+                            .map(|w| w.is_stale(&cfg.model, now))
+                            .unwrap_or(true);
+                        if needs_warm {
+                            drop(warm.take());
+                            append_log("proactive idle pre-warm: warming primary worker[0]");
+                            warm = WarmAgy::spawn(slot, true);
+                        }
+                    }
+                    None => break,
                 }
             }
         });
@@ -1046,6 +1139,7 @@ pub fn start_worker_thread() {
                     if let Ok(ctrl) = serde_json::from_str::<ControlMessage>(&line) {
                         match ctrl.control.as_str() {
                             "wake_recycle" => queue.request_recycle(),
+                            "ensure_warm" => queue.request_ensure_warm(),
                             "cancel" => queue.cancel(&ctrl.conversation_id),
                             _ => {}
                         }
@@ -1278,5 +1372,27 @@ mod tests {
         assert!(should_run_cli_cleanup(None, 1000));
         assert!(!should_run_cli_cleanup(Some(1000), 1000 + CLI_CLEANUP_INTERVAL_SECS - 1));
         assert!(should_run_cli_cleanup(Some(1000), 1000 + CLI_CLEANUP_INTERVAL_SECS));
+    }
+
+    #[test]
+    fn ensure_warm_rate_limits_and_skips_when_slot_0_busy() {
+        let mut q = QueueState::default();
+        assert!(q.maybe_bump_ensure_warm(1000));
+        assert_eq!(q.ensure_warm_epoch, 1);
+        assert!(!q.maybe_bump_ensure_warm(1000 + ENSURE_WARM_COOLDOWN_SECS - 1));
+        q.slot_busy[0] = true;
+        assert!(!q.maybe_bump_ensure_warm(1000 + ENSURE_WARM_COOLDOWN_SECS + 5));
+        q.slot_busy[0] = false;
+        assert!(q.maybe_bump_ensure_warm(1000 + ENSURE_WARM_COOLDOWN_SECS));
+        assert_eq!(q.ensure_warm_epoch, 2);
+    }
+
+    #[test]
+    fn cancel_nudges_ensure_warm_for_pre_invocation_prewarm() {
+        let q = SharedQueue::new();
+        q.cancel("conv-prewarm-test");
+        let st = q.state.lock().unwrap();
+        assert_eq!(st.ensure_warm_epoch, 1);
+        assert_eq!(st.generations.get("conv-prewarm-test").copied(), Some(1));
     }
 }

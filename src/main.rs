@@ -133,7 +133,7 @@ fn run_status() {
     }
     if let Some((tag, url)) = update::cached_available_update() {
         println!(
-            "Update available: {} ({}) — run `agy-ghost-prompt update`",
+            "Update available: {} ({}): run `agy-ghost-prompt update`",
             tag, url
         );
     }

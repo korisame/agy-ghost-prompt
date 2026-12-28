@@ -114,6 +114,34 @@ fn existing_bundle_id(plist_path: &Path) -> Option<String> {
     }
 }
 
+fn select_signing_identity_from_output(stdout: &str) -> String {
+    let mut apple_dev: Option<String> = None;
+    let mut fallback: Option<String> = None;
+    for line in stdout.lines() {
+        // Lines look like: `  1) <40-hex-hash> "Developer ID Application: ..."`
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.split_once(") ").map(|(_, r)| r) else {
+            continue;
+        };
+        let Some(hash) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if hash.len() != 40 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        if rest.contains("Developer ID Application:") {
+            return hash.to_string();
+        }
+        if apple_dev.is_none() && rest.contains("Apple Development:") {
+            apple_dev = Some(hash.to_string());
+        }
+        if fallback.is_none() {
+            fallback = Some(hash.to_string());
+        }
+    }
+    apple_dev.or(fallback).unwrap_or_else(|| "-".to_string())
+}
+
 fn detect_signing_identity() -> String {
     if let Ok(explicit) = std::env::var("AGY_GHOST_CODESIGN_ID") {
         if !explicit.trim().is_empty() {
@@ -126,17 +154,7 @@ fn detect_signing_identity() -> String {
     if let Ok(o) = out {
         if o.status.success() {
             let stdout = String::from_utf8_lossy(&o.stdout);
-            for line in stdout.lines() {
-                // Lines look like: `  1) <40-hex-hash> "Apple Development: ..."`
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.split_once(") ").map(|(_, r)| r) {
-                    if let Some(hash) = rest.split_whitespace().next() {
-                        if hash.len() == 40 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
-                            return hash.to_string();
-                        }
-                    }
-                }
-            }
+            return select_signing_identity_from_output(&stdout);
         }
     }
     "-".to_string()
@@ -562,5 +580,26 @@ mod tests {
             xml_escape("a & b <c> \"d\" 'e'"),
             "a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos;"
         );
+    }
+
+    #[test]
+    fn select_signing_identity_prefers_developer_id_over_apple_dev() {
+        let sample = "\
+  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Apple Development: dev@example.com (TEAM1)\"\n\
+  2) BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB \"Developer ID Application: Example Corp (TEAM2)\"\n\
+     2 valid identities found\n";
+        assert_eq!(
+            select_signing_identity_from_output(sample),
+            "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+        );
+
+        let dev_only = "\
+  1) CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC \"Apple Development: dev@example.com (TEAM1)\"\n";
+        assert_eq!(
+            select_signing_identity_from_output(dev_only),
+            "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+        );
+
+        assert_eq!(select_signing_identity_from_output("0 valid identities found\n"), "-");
     }
 }
