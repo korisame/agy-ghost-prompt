@@ -190,27 +190,24 @@ fn remove_hooks_value(mut root: Value) -> Value {
 
 fn merge_hooks_json(bin_path: &Path) -> Result<(), String> {
     let path = hooks_json_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create hooks dir: {}", e))?;
-    }
-
-    let root: Value = if path.exists() {
-        let raw = fs::read_to_string(&path).map_err(|e| format!("read hooks.json: {}", e))?;
-        if raw.trim().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(&raw).map_err(|e| format!("parse hooks.json: {}", e))?
-        }
-    } else {
-        json!({})
-    };
-
     let bin = bin_path.display().to_string();
-    let merged = merge_hooks_value(root, &bin)?;
-    let pretty = serde_json::to_string_pretty(&merged)
-        .map_err(|e| format!("serialize hooks.json: {}", e))?;
-    fs::write(&path, format!("{}\n", pretty)).map_err(|e| format!("write hooks.json: {}", e))?;
-    Ok(())
+    crate::state::with_file_lock(&path, || {
+        let root: Value = if path.exists() {
+            let raw = fs::read_to_string(&path)?;
+            if raw.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(&raw).map_err(std::io::Error::other)?
+            }
+        } else {
+            json!({})
+        };
+
+        let merged = merge_hooks_value(root, &bin).map_err(std::io::Error::other)?;
+        let pretty = serde_json::to_string_pretty(&merged).map_err(std::io::Error::other)?;
+        crate::state::write_file_atomic(&path, format!("{}\n", pretty).as_bytes(), 0o644)
+    })
+    .map_err(|e| format!("update hooks.json: {}", e))
 }
 
 fn remove_hooks_json_entry() -> Result<(), String> {
@@ -218,17 +215,17 @@ fn remove_hooks_json_entry() -> Result<(), String> {
     if !path.exists() {
         return Ok(());
     }
-    let raw = fs::read_to_string(&path).map_err(|e| format!("read hooks.json: {}", e))?;
-    if raw.trim().is_empty() {
-        return Ok(());
-    }
-    let root: Value =
-        serde_json::from_str(&raw).map_err(|e| format!("parse hooks.json: {}", e))?;
-    let cleaned = remove_hooks_value(root);
-    let pretty = serde_json::to_string_pretty(&cleaned)
-        .map_err(|e| format!("serialize hooks.json: {}", e))?;
-    fs::write(&path, format!("{}\n", pretty)).map_err(|e| format!("write hooks.json: {}", e))?;
-    Ok(())
+    crate::state::with_file_lock(&path, || {
+        let raw = fs::read_to_string(&path)?;
+        if raw.trim().is_empty() {
+            return Ok(());
+        }
+        let root: Value = serde_json::from_str(&raw).map_err(std::io::Error::other)?;
+        let cleaned = remove_hooks_value(root);
+        let pretty = serde_json::to_string_pretty(&cleaned).map_err(std::io::Error::other)?;
+        crate::state::write_file_atomic(&path, format!("{}\n", pretty).as_bytes(), 0o644)
+    })
+    .map_err(|e| format!("clean hooks.json: {}", e))
 }
 
 pub fn run_install() -> Result<(), String> {
@@ -330,7 +327,8 @@ pub fn run_install() -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir LaunchAgents: {}", e))?;
     }
     let cache = cache_dir();
-    fs::create_dir_all(&cache).map_err(|e| format!("mkdir cache: {}", e))?;
+    crate::state::ensure_private_dir(&cache).map_err(|e| format!("mkdir cache: {}", e))?;
+    crate::state::harden_cache_permissions();
 
     let launch_agent_xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>

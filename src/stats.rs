@@ -115,21 +115,17 @@ pub fn load_stats() -> LocalStats {
 }
 
 fn save_stats_to(path: &Path, stats: &LocalStats) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let json = serde_json::to_vec_pretty(stats).map_err(std::io::Error::other)?;
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::state::write_file_atomic(path, &json, 0o600)
 }
 
 fn mutate_stats<F: FnOnce(&mut LocalStats)>(f: F) {
     let path = stats_path();
-    let mut st = load_stats_from(&path);
-    f(&mut st);
-    let _ = save_stats_to(&path, &st);
+    let _ = crate::state::with_file_lock(&path, || {
+        let mut st = load_stats_from(&path);
+        f(&mut st);
+        save_stats_to(&path, &st)
+    });
 }
 
 pub fn record_shown() {
@@ -196,10 +192,12 @@ pub fn record_generation(duration_ms: u64) {
 
 pub fn reset_stats() -> std::io::Result<()> {
     let path = stats_path();
-    if path.exists() {
-        fs::remove_file(&path)?;
-    }
-    Ok(())
+    crate::state::with_file_lock(&path, || {
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        Ok(())
+    })
 }
 
 pub fn recent_style_examples(limit: usize) -> Vec<String> {

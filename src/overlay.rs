@@ -4390,7 +4390,12 @@ define_class!(
         #[unsafe(method(onOpenReleaseNotes:))]
         fn on_open_release_notes(&self, sender: &NSMenuItem) {
             if let Some(url) = represented_string(sender) {
-                let _ = Command::new("/usr/bin/open").arg(&url).spawn();
+                let target = if crate::update::is_allowed_release_url(&url) {
+                    url
+                } else {
+                    "https://github.com/korisame/agy-ghost-prompt/releases/latest".to_string()
+                };
+                let _ = Command::new("/usr/bin/open").arg(&target).spawn();
             }
         }
 

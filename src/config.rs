@@ -185,14 +185,8 @@ pub fn load_config() -> UserConfig {
 
 pub fn save_config(cfg: &UserConfig) -> std::io::Result<()> {
     let path = config_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let pretty = serde_json::to_string_pretty(cfg).map_err(std::io::Error::other)?;
-    fs::write(&tmp, format!("{}\n", pretty))?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    crate::state::write_file_atomic(&path, format!("{}\n", pretty).as_bytes(), 0o600)
 }
 
 #[cfg(test)]

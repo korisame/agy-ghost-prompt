@@ -1762,9 +1762,8 @@ impl DockUI {
                 let mut px = PAD_X + 42.0;
                 let n_sugs = item.suggestions.len().min(3);
                 if n_sugs > 1 {
-                    for s_idx in 0..n_sugs {
+                    for (s_idx, (pbox, pbtn)) in self.sug_pills.iter().enumerate().take(n_sugs) {
                         let pw = 28.0;
-                        let (pbox, pbtn) = &self.sug_pills[s_idx];
                         pbox.setHidden(false);
                         pbox.setFrame(NSRect::new(
                             NSPoint::new(px, bar_y),

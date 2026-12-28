@@ -92,6 +92,18 @@ extern "C" {
         c_str: *const c_char,
         encoding: u32,
     ) -> CFStringRef;
+    fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+    fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
+    fn CFStringGetBytes(
+        the_string: CFStringRef,
+        range: CFRange,
+        encoding: u32,
+        loss_byte: u8,
+        is_external_representation: bool,
+        buffer: *mut u8,
+        max_buf_len: CFIndex,
+        used_buf_len: *mut CFIndex,
+    ) -> CFIndex;
     fn CFStringGetCString(
         the_string: CFStringRef,
         buffer: *mut c_char,
@@ -269,6 +281,9 @@ fn cfstr(s: &str) -> CFStringRef {
     unsafe { CFStringCreateWithCString(ptr::null(), cs.as_ptr(), K_CF_STRING_ENCODING_UTF8) }
 }
 
+const CF_STRING_FAST_BUF_BYTES: usize = 8192;
+const CF_STRING_MAX_BYTES: usize = 512 * 1024;
+
 fn cf_to_string(v: CFTypeRef) -> Option<String> {
     if v.is_null() {
         return None;
@@ -277,18 +292,53 @@ fn cf_to_string(v: CFTypeRef) -> Option<String> {
         if CFGetTypeID(v) != CFStringGetTypeID() {
             return None;
         }
-        let mut buf = vec![0u8; 8192];
+        let mut fast = [0u8; CF_STRING_FAST_BUF_BYTES];
         if CFStringGetCString(
             v,
-            buf.as_mut_ptr() as *mut c_char,
-            buf.len() as CFIndex,
+            fast.as_mut_ptr() as *mut c_char,
+            fast.len() as CFIndex,
             K_CF_STRING_ENCODING_UTF8,
         ) {
-            let cstr = CStr::from_ptr(buf.as_ptr() as *const c_char);
+            let cstr = CStr::from_ptr(fast.as_ptr() as *const c_char);
             return Some(cstr.to_string_lossy().into_owned());
         }
+
+        let len = CFStringGetLength(v);
+        if len <= 0 {
+            return Some(String::new());
+        }
+        let max_size = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8);
+        if max_size > 0 && (max_size as usize) < CF_STRING_MAX_BYTES {
+            let mut dyn_buf = vec![0u8; max_size as usize + 1];
+            if CFStringGetCString(
+                v,
+                dyn_buf.as_mut_ptr() as *mut c_char,
+                dyn_buf.len() as CFIndex,
+                K_CF_STRING_ENCODING_UTF8,
+            ) {
+                let cstr = CStr::from_ptr(dyn_buf.as_ptr() as *const c_char);
+                return Some(cstr.to_string_lossy().into_owned());
+            }
+        }
+
+        let mut trunc_buf = vec![0u8; CF_STRING_MAX_BYTES];
+        let mut used: CFIndex = 0;
+        CFStringGetBytes(
+            v,
+            CFRange {
+                location: 0,
+                length: len,
+            },
+            K_CF_STRING_ENCODING_UTF8,
+            b'?',
+            false,
+            trunc_buf.as_mut_ptr(),
+            trunc_buf.len() as CFIndex,
+            &mut used,
+        );
+        let n = (used.max(0) as usize).min(trunc_buf.len());
+        Some(String::from_utf8_lossy(&trunc_buf[..n]).into_owned())
     }
-    None
 }
 
 fn get_attr(el: AXUIElementRef, name: &str) -> Option<CFTypeRef> {
@@ -2867,5 +2917,24 @@ mod tests {
         assert!(!is_top_left_sidebar_toggle_candidate(&cls, side_panel, win));
         assert!(!is_top_left_sidebar_toggle_candidate(&cls, body_btn, win));
         assert!(!is_top_left_sidebar_toggle_candidate(&["agy-button-icon".to_string()], toggle, win));
+    }
+
+    #[test]
+    fn cf_to_string_handles_strings_above_8kb_and_huge_strings() {
+        let medium = "a".repeat(16_384);
+        let cf_med = cfstr(&medium);
+        assert!(!cf_med.is_null());
+        let got_med = cf_to_string(cf_med);
+        unsafe { CFRelease(cf_med) };
+        assert_eq!(got_med.as_deref(), Some(medium.as_str()));
+
+        let huge = "b".repeat(600_000);
+        let cf_huge = cfstr(&huge);
+        assert!(!cf_huge.is_null());
+        let got_huge = cf_to_string(cf_huge).expect("huge CFString must not return None");
+        unsafe { CFRelease(cf_huge) };
+        assert!(got_huge.len() >= CF_STRING_MAX_BYTES - 4);
+        assert!(got_huge.len() <= CF_STRING_MAX_BYTES);
+        assert!(got_huge.bytes().all(|b| b == b'b'));
     }
 }

@@ -1,12 +1,20 @@
-use crate::state::{append_rotated_log, cache_dir, log_path, now_secs};
+use crate::state::{
+    append_rotated_log, cache_dir, ensure_private_dir, log_path, now_secs, with_file_lock,
+    write_file_atomic,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/korisame/agy-ghost-prompt/releases/latest";
+const FALLBACK_RELEASE_URL: &str =
+    "https://github.com/korisame/agy-ghost-prompt/releases/latest";
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Check GitHub Releases at most once every 24 hours in the background.
 pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 86_400;
@@ -51,22 +59,57 @@ pub fn load_update_state() -> UpdateCheckState {
 }
 
 pub fn save_update_state_to(path: &Path, st: &UpdateCheckState) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let json = serde_json::to_vec_pretty(st).map_err(std::io::Error::other)?;
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-pub fn save_update_state(st: &UpdateCheckState) -> std::io::Result<()> {
-    save_update_state_to(&update_check_path(), st)
+    write_file_atomic(path, &json, 0o600)
 }
 
 pub fn should_check_now(st: &UpdateCheckState, now: u64) -> bool {
     st.last_checked_at == 0 || now.saturating_sub(st.last_checked_at) >= UPDATE_CHECK_INTERVAL_SECS
+}
+
+pub fn is_allowed_release_url(url: &str) -> bool {
+    !url.is_empty()
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        && url.starts_with("https://github.com/korisame/agy-ghost-prompt/")
+}
+
+pub fn is_allowed_download_url(url: &str) -> bool {
+    !url.is_empty()
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        && (url.starts_with("https://github.com/korisame/agy-ghost-prompt/releases/download/")
+            || url.starts_with("https://objects.githubusercontent.com/")
+            || url.starts_with("https://release-assets.githubusercontent.com/"))
+}
+
+pub fn is_safe_asset_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.starts_with('-')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && name.chars().all(|c| !c.is_ascii_control())
+}
+
+pub fn verify_release_checksum(
+    checksums: &str,
+    asset_name: &str,
+    actual_sha256: &str,
+) -> Result<(), String> {
+    let expected = find_expected_sha256(checksums, asset_name).ok_or_else(|| {
+        format!(
+            "checksum entry missing for {} in checksums-sha256.txt; refusing unverified update",
+            asset_name
+        )
+    })?;
+    if actual_sha256.to_lowercase() != expected {
+        return Err(format!(
+            "SHA-256 mismatch for {}: expected {}, got {}",
+            asset_name, expected, actual_sha256
+        ));
+    }
+    Ok(())
 }
 
 /// Returns `Some((tag, html_url))` if the persisted check cache knows about a release newer
@@ -81,8 +124,10 @@ pub fn cached_available_update_from(
     }
     let url = st
         .html_url
-        .clone()
-        .unwrap_or_else(|| "https://github.com/korisame/agy-ghost-prompt/releases/latest".into());
+        .as_deref()
+        .filter(|u| is_allowed_release_url(u))
+        .unwrap_or(FALLBACK_RELEASE_URL)
+        .to_string();
     Some((tag.to_string(), url))
 }
 
@@ -92,18 +137,28 @@ pub fn cached_available_update() -> Option<(String, String)> {
 }
 
 pub fn record_check_result(rel: &ReleaseInfo, now: u64) -> UpdateCheckState {
-    let mut st = load_update_state();
-    st.last_checked_at = now;
-    st.latest_tag = Some(rel.tag_name.clone());
-    st.html_url = Some(rel.html_url.clone());
-    let _ = save_update_state(&st);
-    st
+    let path = update_check_path();
+    let mut out = UpdateCheckState::default();
+    let _ = with_file_lock(&path, || {
+        let mut st = load_update_state_from(&path);
+        st.last_checked_at = now;
+        st.latest_tag = Some(rel.tag_name.clone());
+        st.html_url = is_allowed_release_url(&rel.html_url)
+            .then(|| rel.html_url.clone())
+            .or_else(|| Some(FALLBACK_RELEASE_URL.to_string()));
+        out = st.clone();
+        save_update_state_to(&path, &st)
+    });
+    out
 }
 
 pub fn mark_notified(tag: &str) {
-    let mut st = load_update_state();
-    st.notified_tag = Some(tag.to_string());
-    let _ = save_update_state(&st);
+    let path = update_check_path();
+    let _ = with_file_lock(&path, || {
+        let mut st = load_update_state_from(&path);
+        st.notified_tag = Some(tag.to_string());
+        save_update_state_to(&path, &st)
+    });
 }
 
 fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
@@ -142,6 +197,9 @@ pub fn check_latest_release() -> Result<ReleaseInfo, String> {
     let out = Command::new("/usr/bin/curl")
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
             "--max-time",
             "10",
             "-H",
@@ -165,8 +223,19 @@ pub fn check_latest_release() -> Result<ReleaseInfo, String> {
 }
 
 fn download_file(url: &str, dst: &Path) -> Result<(), String> {
+    if !is_allowed_download_url(url) {
+        return Err(format!("refusing disallowed download URL: {}", url));
+    }
     let out = Command::new("/usr/bin/curl")
-        .args(["-fsSL", "--max-time", "60", "-o"])
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--max-time",
+            "60",
+            "-o",
+        ])
         .arg(dst)
         .arg(url)
         .output()
@@ -292,7 +361,7 @@ pub fn run_update(check_only: bool, notify: bool) -> Result<(), String> {
                 append_rotated_log(&log_path(), &format!("1-click update failed: {}", e));
                 send_notification(
                     "agy-ghost-prompt",
-                    "Update failed — run 'agy-ghost-prompt update' in Terminal for details.",
+                    "Update failed: run 'agy-ghost-prompt update' in Terminal for details.",
                 );
             }
         }
@@ -355,36 +424,68 @@ fn run_update_inner(check_only: bool) -> Result<Option<String>, String> {
         .or_else(|| rel.assets.iter().find(|a| a.name.ends_with("-macos-arm64.tar.gz")))
         .ok_or_else(|| format!("no macOS release archive found in {}", rel.tag_name))?;
 
+    if !is_safe_asset_filename(&archive_asset.name) {
+        return Err(format!(
+            "refusing unsafe release asset name: {:?}",
+            archive_asset.name
+        ));
+    }
+    if !is_allowed_download_url(&archive_asset.browser_download_url) {
+        return Err(format!(
+            "refusing untrusted release asset URL: {}",
+            archive_asset.browser_download_url
+        ));
+    }
+
     let checksum_asset = rel
         .assets
         .iter()
-        .find(|a| a.name == "checksums-sha256.txt");
+        .find(|a| a.name == "checksums-sha256.txt")
+        .ok_or_else(|| {
+            format!(
+                "release {} is missing checksums-sha256.txt; refusing unverified update",
+                rel.tag_name
+            )
+        })?;
+    if !is_safe_asset_filename(&checksum_asset.name) {
+        return Err(format!(
+            "refusing unsafe checksum asset name: {:?}",
+            checksum_asset.name
+        ));
+    }
+    if !is_allowed_download_url(&checksum_asset.browser_download_url) {
+        return Err(format!(
+            "refusing untrusted checksum asset URL: {}",
+            checksum_asset.browser_download_url
+        ));
+    }
 
-    let work_dir = std::env::temp_dir().join(format!("agy-ghost-update-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&work_dir);
-    fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir temp dir: {}", e))?;
+    let base_cache = cache_dir();
+    ensure_private_dir(&base_cache).map_err(|e| format!("mkdir private cache dir: {}", e))?;
+    let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let work_dir = base_cache.join(format!(
+        ".update-staging-{}-{}-{}",
+        std::process::id(),
+        now_secs(),
+        seq
+    ));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&work_dir)
+        .map_err(|e| format!("mkdir private staging dir: {}", e))?;
 
     let result = (|| -> Result<Option<String>, String> {
         let archive_path = work_dir.join(&archive_asset.name);
         println!("Downloading {}...", archive_asset.name);
         download_file(&archive_asset.browser_download_url, &archive_path)?;
 
-        if let Some(cs) = checksum_asset {
-            let cs_path = work_dir.join(&cs.name);
-            download_file(&cs.browser_download_url, &cs_path)?;
-            let cs_text =
-                fs::read_to_string(&cs_path).map_err(|e| format!("read checksums: {}", e))?;
-            if let Some(expected) = find_expected_sha256(&cs_text, &archive_asset.name) {
-                let actual = compute_sha256(&archive_path)?;
-                if actual != expected {
-                    return Err(format!(
-                        "SHA-256 mismatch for {}: expected {}, got {}",
-                        archive_asset.name, expected, actual
-                    ));
-                }
-                println!("SHA-256 verified: {}", actual);
-            }
-        }
+        let cs_path = work_dir.join(&checksum_asset.name);
+        download_file(&checksum_asset.browser_download_url, &cs_path)?;
+        let cs_text =
+            fs::read_to_string(&cs_path).map_err(|e| format!("read checksums: {}", e))?;
+        let actual = compute_sha256(&archive_path)?;
+        verify_release_checksum(&cs_text, &archive_asset.name, &actual)?;
+        println!("SHA-256 verified: {}", actual);
 
         let untar = Command::new("/usr/bin/tar")
             .args(["-xzf"])
@@ -481,5 +582,76 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  agy-ghost-prom
         save_update_state_to(&path, &st).unwrap();
         assert_eq!(load_update_state_from(&path), st);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn verify_release_checksum_fails_closed_on_missing_or_mismatch() {
+        let good_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let wrong_hash = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        let sample = format!("{}  agy-ghost-prompt-v0.6.6-macos-universal.tar.gz\n", good_hash);
+        assert!(verify_release_checksum(
+            &sample,
+            "agy-ghost-prompt-v0.6.6-macos-universal.tar.gz",
+            good_hash
+        )
+        .is_ok());
+        assert!(verify_release_checksum(
+            &sample,
+            "agy-ghost-prompt-v0.6.6-macos-universal.tar.gz",
+            wrong_hash
+        )
+        .is_err());
+        assert!(verify_release_checksum(
+            &sample,
+            "agy-ghost-prompt-v0.6.6-macos-arm64.tar.gz",
+            good_hash
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn validates_release_urls_download_urls_and_asset_names() {
+        assert!(is_allowed_release_url(
+            "https://github.com/korisame/agy-ghost-prompt/releases/tag/v0.6.6"
+        ));
+        assert!(!is_allowed_release_url("https://evil.example/v0.6.6"));
+        assert!(!is_allowed_release_url(
+            "http://github.com/korisame/agy-ghost-prompt/releases/tag/v0.6.6"
+        ));
+        assert!(!is_allowed_release_url(
+            "https://github.com/korisame/agy-ghost-prompt/releases/tag/v0.6.6\n"
+        ));
+
+        assert!(is_allowed_download_url(
+            "https://github.com/korisame/agy-ghost-prompt/releases/download/v0.6.6/agy-ghost-prompt-v0.6.6-macos-universal.tar.gz"
+        ));
+        assert!(is_allowed_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-123"
+        ));
+        assert!(is_allowed_download_url(
+            "https://release-assets.githubusercontent.com/asset"
+        ));
+        assert!(!is_allowed_download_url("https://evil.example/pkg.tar.gz"));
+        assert!(!is_allowed_download_url(
+            "http://objects.githubusercontent.com/asset"
+        ));
+
+        assert!(is_safe_asset_filename("agy-ghost-prompt-v0.6.6-macos-universal.tar.gz"));
+        assert!(!is_safe_asset_filename("../evil.tar.gz"));
+        assert!(!is_safe_asset_filename("dir/evil.tar.gz"));
+        assert!(!is_safe_asset_filename("-flag.tar.gz"));
+        assert!(!is_safe_asset_filename(".."));
+        assert!(!is_safe_asset_filename(""));
+
+        let untrusted = UpdateCheckState {
+            last_checked_at: 100,
+            latest_tag: Some("v9.9.9".into()),
+            html_url: Some("file:///Applications/Calculator.app".into()),
+            notified_tag: None,
+        };
+        assert_eq!(
+            cached_available_update_from(&untrusted, "0.6.5"),
+            Some(("v9.9.9".into(), FALLBACK_RELEASE_URL.into()))
+        );
     }
 }

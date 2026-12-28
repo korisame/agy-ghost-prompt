@@ -15,6 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -33,6 +34,26 @@ const CANCEL_POLL_SLICE_MS: u64 = 150;
 /// Keep warm `agy` process alive for 60 minutes during active work (sleep/wake recycles proactively).
 const MAX_IDLE_SECS: u64 = 3600;
 const MAX_QUEUED_JOBS: usize = 24;
+const MAX_SOCKET_LINE_BYTES: usize = 64 * 1024;
+
+fn read_capped_socket_line<R: BufRead>(
+    reader: R,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    let mut line = String::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_line(&mut line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if line.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "worker socket payload exceeded cap",
+        ));
+    }
+    Ok(Some(line))
+}
 
 static WAKE_RECYCLE_QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -950,8 +971,9 @@ pub fn start_worker_thread() {
 
     // Dedicated ultra-lightweight socket accept thread (never blocks on `agy` execution!)
     std::thread::spawn(move || {
+        crate::state::harden_cache_permissions();
         let dir = cache_dir();
-        let _ = fs::create_dir_all(&dir);
+        let _ = crate::state::ensure_private_dir(&dir);
         let sock = socket_path();
         let _ = fs::remove_file(&sock);
 
@@ -959,24 +981,30 @@ pub fn start_worker_thread() {
             append_log(&format!("failed to bind worker socket {:?}", sock));
             return;
         };
+        let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
 
         for stream in listener.incoming() {
             let Ok(stream) = stream else {
                 continue;
             };
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
-                if let Ok(ctrl) = serde_json::from_str::<ControlMessage>(&line) {
-                    match ctrl.control.as_str() {
-                        "wake_recycle" => queue.request_recycle(),
-                        "cancel" => queue.cancel(&ctrl.conversation_id),
-                        _ => {}
+            let reader = BufReader::new(stream);
+            match read_capped_socket_line(reader, MAX_SOCKET_LINE_BYTES) {
+                Ok(Some(line)) if !line.trim().is_empty() => {
+                    if let Ok(ctrl) = serde_json::from_str::<ControlMessage>(&line) {
+                        match ctrl.control.as_str() {
+                            "wake_recycle" => queue.request_recycle(),
+                            "cancel" => queue.cancel(&ctrl.conversation_id),
+                            _ => {}
+                        }
+                    } else if let Ok(job) = serde_json::from_str::<WorkerJob>(&line) {
+                        queue.enqueue(job);
                     }
-                } else if let Ok(job) = serde_json::from_str::<WorkerJob>(&line) {
-                    queue.enqueue(job);
                 }
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    append_log("ignored oversized worker socket payload (>64 KB)");
+                }
+                _ => {}
             }
         }
     });
@@ -1174,5 +1202,21 @@ mod tests {
         assert_eq!(out, AskOutcome::Cancelled);
         assert!(w.poisoned);
         assert!(started.elapsed() < Duration::from_millis(900));
+    }
+
+    #[test]
+    fn read_capped_socket_line_accepts_valid_and_rejects_oversized() {
+        let valid = b"{\"control\":\"cancel\",\"conversation_id\":\"abc\"}\n";
+        let got = read_capped_socket_line(io::Cursor::new(valid), 128).unwrap();
+        assert_eq!(got.as_deref(), Some("{\"control\":\"cancel\",\"conversation_id\":\"abc\"}\n"));
+
+        assert_eq!(
+            read_capped_socket_line(io::Cursor::new(b""), 128).unwrap(),
+            None
+        );
+
+        let oversized = vec![b'x'; 200];
+        let err = read_capped_socket_line(io::Cursor::new(oversized), 128).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

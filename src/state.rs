@@ -3,8 +3,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const MAX_AGE_SECS: u64 = DEFAULT_MAX_AGE_SECS; // default 7 days
 const MAX_BY_TITLE_ENTRIES: usize = 100;
@@ -179,18 +184,148 @@ pub fn ui_command_path() -> PathBuf {
     cache_dir().join("ui_command.json")
 }
 
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+}
+
+fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if parent == cache_dir() {
+            ensure_private_dir(parent)?;
+        } else {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    Ok(())
+}
+
+/// Enforces private owner-only permissions on the cache directory (0700) and its
+/// sensitive state, log, and socket files (0600).
+pub fn harden_cache_permissions() {
+    let dir = cache_dir();
+    let _ = ensure_private_dir(&dir);
+    for name in [
+        "state.json",
+        "learning.json",
+        "stats.json",
+        "update_check.json",
+        "daemon.log",
+        "hook.log",
+        "worker.sock",
+    ] {
+        let p = dir.join(name);
+        if let Err(e) = fs::set_permissions(&p, fs::Permissions::from_mode(0o600)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                let _ = e;
+            }
+        }
+    }
+}
+
+/// Writes `bytes` atomically to `path` using a unique sibling temp file created exclusively
+/// with `mode` permissions (`O_CREAT | O_EXCL`), preventing intra-process temp collisions.
+pub fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    ensure_parent_dir(path)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+
+    let mut last_err = None;
+    let mut opened = None;
+    for _ in 0..8 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{}.{}.{}.tmp", name, pid, seq));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)
+        {
+            Ok(file) => {
+                opened = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut file) = opened.ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to allocate unique temp file",
+            )
+        })
+    })?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Runs `f` while holding an exclusive BSD `flock` on a persistent sibling `.lock` file.
+/// On macOS, `flock` locks per open file description, serializing both threads in the same
+/// daemon and separate CLI/hook processes cleanly without lost updates.
+pub fn with_file_lock<T, F: FnOnce() -> std::io::Result<T>>(
+    target_path: &Path,
+    f: F,
+) -> std::io::Result<T> {
+    ensure_parent_dir(target_path)?;
+    let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
+    let name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let lock_path = parent.join(format!(".{}.lock", name));
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)?;
+    let fd = lock_file.as_raw_fd();
+    loop {
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+    // Dropping `lock_file` releases the flock automatically even on error/early return.
+    let res = f();
+    drop(lock_file);
+    res
+}
+
 /// Sends a lightweight one-shot UI command (`"open_prefs"` / `"open_dock"`) to the running
 /// daemon by atomically writing `~/.cache/agy-ghost-prompt/ui_command.json`, waking its
 /// existing kernel `kqueue` watcher in <20ms with zero polling.
 pub fn send_ui_command(cmd: &str) -> std::io::Result<()> {
-    let dir = cache_dir();
-    fs::create_dir_all(&dir)?;
-    let path = ui_command_path();
-    let tmp = dir.join(format!("ui_command.{}.tmp", std::process::id()));
     let payload = serde_json::json!({ "cmd": cmd, "ts": now_secs() }).to_string();
-    fs::write(&tmp, payload)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    write_file_atomic(&ui_command_path(), payload.as_bytes(), 0o600)
 }
 
 /// Consumes any pending UI command written by CLI helpers (`prefs` / `dock`).
@@ -252,28 +387,30 @@ pub fn active_entries_sorted(state: &GhostState, now: u64, max_age: u64) -> Vec<
 /// Appends a single timestamped line to `path`, rotating cleanly when the file exceeds `MAX_LOG_BYTES`
 /// by keeping the newest `LOG_KEEP_BYTES` aligned to a newline boundary.
 pub fn append_rotated_log_with_cap(path: &Path, msg: &str, max_bytes: u64, keep_bytes: usize) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(meta) = fs::metadata(path) {
-        if meta.len() >= max_bytes {
-            if let Ok(bytes) = fs::read(path) {
-                let start = bytes.len().saturating_sub(keep_bytes);
-                let aligned = bytes[start..]
-                    .iter()
-                    .position(|&b| b == b'\n')
-                    .map(|p| start + p + 1)
-                    .unwrap_or(start);
-                let tmp = path.with_extension(format!("log.{}.tmp", std::process::id()));
-                if fs::write(&tmp, &bytes[aligned..]).is_ok() {
-                    let _ = fs::rename(&tmp, path);
+    let _ = with_file_lock(path, || {
+        if let Ok(meta) = fs::metadata(path) {
+            if meta.len() >= max_bytes {
+                if let Ok(bytes) = fs::read(path) {
+                    let start = bytes.len().saturating_sub(keep_bytes);
+                    let aligned = bytes[start..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map(|p| start + p + 1)
+                        .unwrap_or(start);
+                    let _ = write_file_atomic(path, &bytes[aligned..], 0o600);
                 }
             }
         }
-    }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "[{}] {}", now_secs(), msg);
-    }
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)
+        {
+            let _ = writeln!(f, "[{}] {}", now_secs(), msg);
+        }
+        Ok(())
+    });
 }
 
 pub fn append_rotated_log(path: &Path, msg: &str) {
@@ -336,13 +473,8 @@ pub fn load_state() -> GhostState {
 }
 
 fn write_state_atomic(state: &GhostState) -> std::io::Result<()> {
-    let dir = cache_dir();
-    fs::create_dir_all(&dir)?;
-    let tmp = dir.join(format!("state.{}.tmp", std::process::id()));
     let json = serde_json::to_vec_pretty(state).map_err(std::io::Error::other)?;
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, state_path())?;
-    Ok(())
+    write_file_atomic(&state_path(), &json, 0o600)
 }
 
 pub fn is_generic_window_title(title: &str) -> bool {
@@ -447,13 +579,15 @@ pub fn save_suggestion_to_state(
 }
 
 pub fn save_suggestion(entry: SuggestionEntry) -> std::io::Result<()> {
-    let mut state = load_state();
-    let now = now_secs();
-    let max_age = load_config().max_age_secs;
-    if !save_suggestion_to_state(&mut state, entry, now, max_age) {
-        return Ok(());
-    }
-    write_state_atomic(&state)
+    with_file_lock(&state_path(), || {
+        let mut state = load_state();
+        let now = now_secs();
+        let max_age = load_config().max_age_secs;
+        if !save_suggestion_to_state(&mut state, entry, now, max_age) {
+            return Ok(());
+        }
+        write_state_atomic(&state)
+    })
 }
 
 fn is_stale_for_turn(existing: &SuggestionEntry, conversation_id: &str, new_turn_count: usize) -> bool {
@@ -502,39 +636,43 @@ pub fn clear_stale_turn_for_conversation(
     if conversation_id.is_empty() || new_turn_count == 0 {
         return Ok(false);
     }
-    let mut state = load_state();
-    if clear_stale_turn_in_state(&mut state, conversation_id, new_turn_count, window_title) {
-        write_state_atomic(&state)?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    with_file_lock(&state_path(), || {
+        let mut state = load_state();
+        if clear_stale_turn_in_state(&mut state, conversation_id, new_turn_count, window_title) {
+            write_state_atomic(&state)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
 }
 
 pub fn clear_suggestion(conversation_id: &str, window_title: Option<&str>) -> std::io::Result<()> {
-    let mut state = load_state();
-    state.by_title.retain(|k, v| {
-        let same_conv = !conversation_id.is_empty() && v.conversation_id == conversation_id;
-        let same_title = window_title
-            .map(|t| titles_match_window(k, t))
-            .unwrap_or(false);
-        !(same_conv || same_title)
-    });
-    if let Some(ref latest) = state.latest {
-        let same_conv = !conversation_id.is_empty() && latest.conversation_id == conversation_id;
-        let same_title = window_title
-            .and_then(|wt| {
-                latest
-                    .window_title
-                    .as_deref()
-                    .map(|lt| titles_match_window(&normalize_title(lt), wt))
-            })
-            .unwrap_or(false);
-        if same_conv || same_title {
-            state.latest = None;
+    with_file_lock(&state_path(), || {
+        let mut state = load_state();
+        state.by_title.retain(|k, v| {
+            let same_conv = !conversation_id.is_empty() && v.conversation_id == conversation_id;
+            let same_title = window_title
+                .map(|t| titles_match_window(k, t))
+                .unwrap_or(false);
+            !(same_conv || same_title)
+        });
+        if let Some(ref latest) = state.latest {
+            let same_conv = !conversation_id.is_empty() && latest.conversation_id == conversation_id;
+            let same_title = window_title
+                .and_then(|wt| {
+                    latest
+                        .window_title
+                        .as_deref()
+                        .map(|lt| titles_match_window(&normalize_title(lt), wt))
+                })
+                .unwrap_or(false);
+            if same_conv || same_title {
+                state.latest = None;
+            }
         }
-    }
-    write_state_atomic(&state)
+        write_state_atomic(&state)
+    })
 }
 
 pub fn pick_suggestion<'a>(
@@ -1120,5 +1258,62 @@ mod tests {
             MAX_AGE_SECS
         )
         .is_none());
+    }
+
+    #[test]
+    fn ensure_private_dir_sets_mode_0700() {
+        let dir = std::env::temp_dir().join(format!(
+            "agy-ghost-privdir-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        ensure_private_dir(&dir).unwrap();
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_locked_writes_preserve_every_update() {
+        let dir = std::env::temp_dir().join(format!(
+            "agy-ghost-lock-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        ensure_private_dir(&dir).unwrap();
+        let target = dir.join("counter.json");
+        write_file_atomic(&target, b"0", 0o600).unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let p = target.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    with_file_lock(&p, || {
+                        let raw = fs::read_to_string(&p).unwrap_or_else(|_| "0".into());
+                        let n: u64 = raw.trim().parse().unwrap_or(0);
+                        write_file_atomic(&p, (n + 1).to_string().as_bytes(), 0o600)
+                    })
+                    .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let final_val: u64 = fs::read_to_string(&target).unwrap().trim().parse().unwrap();
+        assert_eq!(final_val, 200);
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {:?}", leftovers);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

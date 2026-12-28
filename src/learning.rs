@@ -79,21 +79,17 @@ pub fn load_store() -> LearningStore {
 }
 
 fn save_store_to(path: &Path, store: &LearningStore) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let json = serde_json::to_vec_pretty(store).map_err(std::io::Error::other)?;
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::state::write_file_atomic(path, &json, 0o600)
 }
 
 fn mutate_store<F: FnOnce(&mut LearningStore)>(f: F) {
     let path = learning_path();
-    let mut store = load_store_from(&path);
-    f(&mut store);
-    let _ = save_store_to(&path, &store);
+    let _ = crate::state::with_file_lock(&path, || {
+        let mut store = load_store_from(&path);
+        f(&mut store);
+        save_store_to(&path, &store)
+    });
 }
 
 fn clip(s: &str, max_chars: usize) -> String {

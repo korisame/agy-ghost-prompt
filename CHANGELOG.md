@@ -2,6 +2,14 @@
 
 All notable changes to `agy-ghost-prompt` are documented here.
 
+## [v0.6.6] - 2026-12-28
+
+### Security & Reliability
+- **Fail-closed self-updater with URL/path validation (`src/update.rs`, `src/overlay.rs`)**: refuse updates when `checksums-sha256.txt` or the matching archive entry is missing, validate GitHub HTTPS release and download URLs plus safe asset filenames, enforce `--proto =https --tlsv1.2` on `curl`, and stage downloads inside a unique `0700` directory in the private cache instead of `/tmp`.
+- **Cross-process locked, unique-temp atomic file writes (`src/state.rs`, `src/learning.rs`, `src/stats.rs`, `src/config.rs`, `src/update.rs`, `src/install.rs`)**: added `with_file_lock` (`flock(LOCK_EX)`) and `write_file_atomic` (exclusive `O_CREAT | O_EXCL` sibling temp files with PID + atomic counter) across `state.json`, `learning.json`, `stats.json`, `config.json`, `update_check.json`, log rotation, and `hooks.json` updates to eliminate lost updates and intra-process temp collisions.
+- **Private cache/socket permissions and bounded socket reads (`src/worker.rs`, `src/state.rs`, `src/install.rs`)**: enforce `0700` on `~/.cache/agy-ghost-prompt` and `0600` on `worker.sock`, JSON state files, and logs, and cap worker socket reads at 64 KB (`read_capped_socket_line`).
+- **Dynamic `cf_to_string` sizing for large Accessibility strings (`src/ax.rs`)**: avoid returning `None` when composer text exceeds 8 KB by dynamically sizing via `CFStringGetLength` / `CFStringGetMaximumSizeForEncoding` and capping huge pastes at 512 KB via `CFStringGetBytes`.
+
 ## [v0.6.5] - 2026-12-25
 
 ### Improvements
